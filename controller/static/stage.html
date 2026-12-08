@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DigiLive 舞台</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  video{width:100%;height:100%;object-fit:contain;background:#000}
+  .tag{position:fixed;left:12px;bottom:10px;padding:3px 8px;border-radius:4px;background:rgba(0,0,0,.45);color:#eaf6f3;font:12px/1.4 "Microsoft YaHei",sans-serif;letter-spacing:.5px}
+  #gate,#hold{position:fixed;inset:0;display:none;place-items:center;background:rgba(0,0,0,.84);color:#e6f4f1;font:14px/1.8 "Microsoft YaHei",sans-serif;text-align:center;z-index:10}
+  #gate button,#hold button{margin-top:12px;padding:10px 22px;border-radius:8px;border:1px solid #37b3a4;background:#14504a;color:#e6f4f1;font-size:14px;cursor:pointer}
+  #hold{display:grid}
+  #hold .warn{color:#ffb4a2;font-size:18px;margin-bottom:8px}
+</style>
+</head>
+<body>
+<video id="video" playsinline autoplay muted></video>
+<div class="tag">AI 数字人 · 实时驱动</div>
+<div id="gate"><div><div>点击开始以允许播放音频</div><button id="gate-btn">开始</button><div id="gate-msg" style="margin-top:10px;opacity:.7"></div></div></div>
+<div id="hold"><div><div class="warn">舞台未连接</div><div id="hold-msg">请从控制台重新获取舞台链接。</div><button id="hold-btn" style="display:none">解除静音，继续观看</button></div></div>
+<script>
+const qs = new URLSearchParams(location.search);
+const ticket = qs.get('ticket') || '';
+const avatar = qs.get('avatar') || 'wav2lip256_avatar1';
+const video = document.getElementById('video');
+const gate = document.getElementById('gate');
+const gateMsg = document.getElementById('gate-msg');
+const hold = document.getElementById('hold');
+const holdMsg = document.getElementById('hold-msg');
+const holdBtn = document.getElementById('hold-btn');
+let pc = null, lease = '', tries = 0, hbTimer = null, stateTimer = null, lastErr = null;
+let mutedBySafety = false, manualMute = true, connected = false;
+
+function showHold(msg, canResume) {
+  holdMsg.textContent = msg;
+  hold.style.display = 'grid';
+  holdBtn.style.display = canResume ? 'inline-block' : 'none';
+}
+
+async function post(path, body, keepalive) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (path === '/v1/stage/offer') headers['X-Stage-Ticket'] = ticket;
+  if (lease) headers['X-Stage-Lease'] = lease;
+  const r = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body), keepalive: !!keepalive });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const e = new Error(data.error || `HTTP ${r.status}`);
+    e.status = r.status;
+    throw e;
+  }
+  return data;
+}
+
+function applyMuted() { video.muted = manualMute || mutedBySafety; }
+
+async function release() {
+  try { await post('/v1/stage/actions', { action: 'release', lease }, true); } catch (e) {}
+}
+
+async function heartbeat() {
+  if (!lease || !connected) return;
+  try {
+    const st = await post('/v1/stage/heartbeat', { lease });
+    handleState(st);
+  } catch (e) {
+    stopLoops();
+    showHold('舞台心跳中断：' + e.message, false);
+  }
+}
+
+function handleState(st) {
+  const p = st.playout || {};
+  const safety = !!(p.estop || p.safe_hold);
+  const wasSafety = mutedBySafety;
+  mutedBySafety = safety;
+  applyMuted();
+  if (safety) {
+    showHold(p.estop ? '急停已触发：已本地静音。请在控制台恢复后重新连接。'
+                     : '安全保持：' + (p.hold_reason || '播报异常') + '。已本地静音，请人工核对。', false);
+  } else if (wasSafety) {
+    showHold('安全保持已解除。确认画面与商品一致后，可手动解除静音。', true);
+  } else if (hold.style.display !== 'none' && connected) {
+    hold.style.display = 'none';
+  }
+}
+
+async function pollState() {
+  if (!lease || !connected) return;
+  try {
+    const r = await fetch('/v1/stage/state?lease=' + encodeURIComponent(lease), { cache: 'no-store' });
+    if (!r.ok) return;
+    handleState(await r.json());
+  } catch (e) {}
+}
+
+function stopLoops() {
+  connected = false;
+  if (hbTimer) clearInterval(hbTimer);
+  if (stateTimer) clearInterval(stateTimer);
+  hbTimer = stateTimer = null;
+}
+
+async function connect() {
+  if (!ticket) { showHold('缺少舞台 ticket。请关闭本页，从控制台点“打开舞台”。', false); return; }
+  hold.style.display = 'grid';
+  holdMsg.textContent = '正在连接舞台…';
+  if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+  pc = new RTCPeerConnection({ iceServers: [] });
+  const media = new MediaStream();
+  video.srcObject = media;
+  pc.addTransceiver('audio', { direction: 'recvonly' });
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.ontrack = (ev) => {
+    media.addTrack(ev.track);
+    video.play().catch(() => {});
+  };
+  await pc.setLocalDescription(await pc.createOffer());
+  await new Promise((resolve) => {
+    if (pc.iceGatheringState === 'complete') return resolve();
+    const check = () => { if (pc.iceGatheringState === 'complete') { pc.removeEventListener('icegatheringstatechange', check); resolve(); } };
+    pc.addEventListener('icegatheringstatechange', check);
+    setTimeout(resolve, 2500);
+  });
+  const ans = await post('/v1/stage/offer', { sdp: pc.localDescription.sdp, avatar });
+  if (!ans.sdp) throw new Error('引擎没有返回 answer');
+  await pc.setRemoteDescription({ type: 'answer', sdp: ans.sdp });
+  lease = ans.lease || '';
+  connected = true;
+  tries = 0;
+  hold.style.display = 'none';
+  gate.style.display = 'grid';
+  if (hbTimer) clearInterval(hbTimer);
+  if (stateTimer) clearInterval(stateTimer);
+  hbTimer = setInterval(heartbeat, 5000);
+  stateTimer = setInterval(pollState, 1200);
+  heartbeat();
+}
+
+function retry(err) {
+  if (err) lastErr = err;
+  if (tries >= 5) {
+    if (lastErr && lastErr.status === 409) {
+      showHold('舞台已在另一个窗口连接：请关闭旧舞台标签/窗口，等待约 45 秒后再刷新本页；或回控制台重新点“打开舞台”。', false);
+    } else if (lastErr && /Maximum session limit/i.test(lastErr.message)) {
+      showHold('引擎只允许 1 个舞台会话，旧会话还没释放。请关闭旧舞台窗口后刷新本页。', false);
+    } else {
+      showHold('连接失败：' + (lastErr ? lastErr.message : '确认引擎已启动、旧舞台已关闭，且 ticket 未过期。') + '（可回控制台重新获取链接）', false);
+    }
+    return;
+  }
+  tries += 1;
+  setTimeout(() => connect().catch(retry), 1200 * tries);
+}
+
+document.getElementById('gate-btn').onclick = async () => {
+  manualMute = false;
+  applyMuted();
+  let ok = false;
+  try { await video.play(); ok = !video.paused; } catch (e) { ok = false; }
+  if (ok) {
+    gate.style.display = 'none';
+  } else {
+    gate.style.display = 'grid';
+    gateMsg.textContent = '浏览器阻止了自动播放，请再点一次“开始”，或允许本站播放声音。';
+  }
+};
+
+holdBtn.onclick = async () => {
+  manualMute = false;
+  applyMuted();
+  try { await video.play(); } catch (e) {}
+  if (!video.paused) hold.style.display = 'none';
+};
+
+window.addEventListener('pagehide', () => {
+  stopLoops();
+  try { pc && pc.close(); } catch (e) {}
+  release();
+});
+
+connect().catch(retry);
+</script>
+</body>
+</html>

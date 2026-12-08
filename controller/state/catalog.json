@@ -1,0 +1,481 @@
+{
+  "revision": 2,
+  "note": "A12 为主播稿演示 SKU，参数待商品页/铭牌核验；A09/A11 保持测试数据。",
+  "products": [
+    {
+      "sku": "A09",
+      "name": "A09 电动行李箱（测试数据）",
+      "aliases": [
+        "A9",
+        "A09款"
+      ],
+      "status": "test"
+    },
+    {
+      "sku": "A11",
+      "name": "A11 电动行李箱（测试数据）",
+      "aliases": [
+        "A11款"
+      ],
+      "status": "test"
+    },
+    {
+      "sku": "A12",
+      "name": "A12 电动骑行行李箱（主播稿·待核验）",
+      "aliases": [
+        "A12款",
+        "骑行箱"
+      ],
+      "status": "test"
+    }
+  ],
+  "facts": [
+    {
+      "sku": "A09",
+      "field": "weight",
+      "value": "7.6",
+      "unit": "kg",
+      "condition": "含电池和轮组",
+      "source_id": "S-TEST-09",
+      "source_quote": "【测试】A09 整机自重 7.6 kg（含电池和轮组）",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A09",
+      "field": "size",
+      "value": "55 × 40 × 23",
+      "unit": "cm",
+      "condition": "箱体外部尺寸，不含拉杆伸出部分",
+      "source_id": "S-TEST-09",
+      "source_quote": "【测试】A09 外观 55×40×23 cm（不含拉杆）",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A09",
+      "field": "battery",
+      "value": "74",
+      "unit": "Wh",
+      "condition": "额定能量，11.1V 6.6Ah",
+      "source_id": "S-TEST-09",
+      "source_quote": "【测试】A09 电池额定能量 74 Wh（11.1V 6.6Ah）",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A09",
+      "field": "detach",
+      "value": "可以",
+      "unit": "",
+      "condition": "按说明书操作，拆前先关机",
+      "source_id": "S-TEST-09",
+      "source_quote": "【测试】A09 电池可拆卸，拆卸前需关机",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A09",
+      "field": "charging",
+      "value": "约 3.5",
+      "unit": "小时",
+      "condition": "原装充电器、电量耗尽起充",
+      "source_id": "S-TEST-09",
+      "source_quote": "【测试】A09 原装充电器约 3.5 小时充满",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A09",
+      "field": "range",
+      "value": "约 6",
+      "unit": "公里",
+      "condition": "载重 60 kg、平路、常温、单人骑行",
+      "source_id": "S-TEST-09",
+      "source_quote": "【测试】A09 标称续航约 6 km（60kg 平路）",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A09",
+      "field": "load",
+      "value": "90",
+      "unit": "kg",
+      "condition": "骑行载荷；箱内容积另计",
+      "source_id": "S-TEST-09",
+      "source_quote": "【测试】A09 最大骑行载荷 90 kg",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A09",
+      "field": "warranty",
+      "value": "整机一年，电池六个月",
+      "unit": "",
+      "condition": "以订单适用的店铺售后条款为准",
+      "source_id": "S-TEST-09",
+      "source_quote": "【测试】A09 质保：整机一年、电池六个月",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A09",
+      "field": "price",
+      "value": "以商品页为准",
+      "unit": "",
+      "condition": "价格和优惠随时变化",
+      "source_id": "S-TEST-09",
+      "source_quote": "【测试】A09 价格不在口播中固定报价",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": false,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A11",
+      "field": "weight",
+      "value": "8.9",
+      "unit": "kg",
+      "condition": "含电池和轮组",
+      "source_id": "S-TEST-11",
+      "source_quote": "【测试】A11 整机自重 8.9 kg（含电池和轮组）",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A11",
+      "field": "size",
+      "value": "60 × 42 × 25",
+      "unit": "cm",
+      "condition": "箱体外部尺寸，不含拉杆伸出部分",
+      "source_id": "S-TEST-11",
+      "source_quote": "【测试】A11 外观 60×42×25 cm（不含拉杆）",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A11",
+      "field": "battery",
+      "value": "99",
+      "unit": "Wh",
+      "condition": "额定能量，14.8V 6.7Ah",
+      "source_id": "S-TEST-11",
+      "source_quote": "【测试】A11 电池额定能量 99 Wh（14.8V 6.7Ah）",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A11",
+      "field": "detach",
+      "value": "可以",
+      "unit": "",
+      "condition": "按说明书操作，拆前先关机",
+      "source_id": "S-TEST-11",
+      "source_quote": "【测试】A11 电池可拆卸，拆卸前需关机",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A11",
+      "field": "charging",
+      "value": "约 4",
+      "unit": "小时",
+      "condition": "原装充电器、电量耗尽起充",
+      "source_id": "S-TEST-11",
+      "source_quote": "【测试】A11 原装充电器约 4 小时充满",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A11",
+      "field": "range",
+      "value": "约 8",
+      "unit": "公里",
+      "condition": "载重 75 kg、平路、常温、单人骑行",
+      "source_id": "S-TEST-11",
+      "source_quote": "【测试】A11 标称续航约 8 km（75kg 平路）",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A11",
+      "field": "load",
+      "value": "110",
+      "unit": "kg",
+      "condition": "骑行载荷；箱内容积另计",
+      "source_id": "S-TEST-11",
+      "source_quote": "【测试】A11 最大骑行载荷 110 kg",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A11",
+      "field": "warranty",
+      "value": "整机一年，电池六个月",
+      "unit": "",
+      "condition": "以订单适用的店铺售后条款为准",
+      "source_id": "S-TEST-11",
+      "source_quote": "【测试】A11 质保：整机一年、电池六个月",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A11",
+      "field": "price",
+      "value": "以商品页为准",
+      "unit": "",
+      "condition": "价格和优惠随时变化",
+      "source_id": "S-TEST-11",
+      "source_quote": "【测试】A11 价格不在口播中固定报价",
+      "valid_from": "2026-12-01",
+      "valid_to": "2026-12-31",
+      "speakable": false,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A12",
+      "field": "weight",
+      "value": "9",
+      "unit": "kg",
+      "condition": "含电池",
+      "source_id": "S-TEST-12",
+      "source_quote": "A12 整机净重 9 kg（含电池）。【测试】主播口播稿 2026-12-03：A12 参数，待商品页/铭牌核验",
+      "valid_from": "2026-12-03",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A12",
+      "field": "size",
+      "value": "38 × 23.5 × 58",
+      "unit": "cm",
+      "condition": "箱体外部尺寸",
+      "source_id": "S-TEST-12",
+      "source_quote": "A12 箱体 38 × 23.5 × 58 cm。【测试】主播口播稿 2026-12-03：A12 参数，待商品页/铭牌核验",
+      "valid_from": "2026-12-03",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A12",
+      "field": "battery",
+      "value": "93.6",
+      "unit": "Wh",
+      "condition": "36V 电池",
+      "source_id": "S-TEST-12",
+      "source_quote": "A12 电池 36V、93.6 Wh。【测试】主播口播稿 2026-12-03：A12 参数，待商品页/铭牌核验",
+      "valid_from": "2026-12-03",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A12",
+      "field": "detach",
+      "value": "可以",
+      "unit": "",
+      "condition": "按说明书拆装",
+      "source_id": "S-TEST-12",
+      "source_quote": "A12 电池可以拆下，拆装前先关机。【测试】主播口播稿 2026-12-03：A12 参数，待商品页/铭牌核验",
+      "valid_from": "2026-12-03",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A12",
+      "field": "charging",
+      "value": "2.5",
+      "unit": "小时",
+      "condition": "使用原装充电器",
+      "source_id": "S-TEST-12",
+      "source_quote": "A12 满电约 2 到 3 小时。【测试】主播口播稿 2026-12-03：A12 参数，待商品页/铭牌核验",
+      "valid_from": "2026-12-03",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A12",
+      "field": "range",
+      "value": "8–15",
+      "unit": "公里",
+      "condition": "标称续航，视载重与路况",
+      "source_id": "S-TEST-12",
+      "source_quote": "A12 标称续航 8 到 15 公里。【测试】主播口播稿 2026-12-03：A12 参数，待商品页/铭牌核验",
+      "valid_from": "2026-12-03",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A12",
+      "field": "load",
+      "value": "120",
+      "unit": "kg",
+      "condition": "最大承重",
+      "source_id": "S-TEST-12",
+      "source_quote": "A12 最大承重 120 kg。【测试】主播口播稿 2026-12-03：A12 参数，待商品页/铭牌核验",
+      "valid_from": "2026-12-03",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A12",
+      "field": "warranty",
+      "value": "整机一年，电池六个月",
+      "unit": "",
+      "condition": "以商品页为准",
+      "source_id": "S-TEST-12",
+      "source_quote": "A12 箱体质保一年、电池六个月。【测试】主播口播稿 2026-12-03：A12 参数，待商品页/铭牌核验",
+      "valid_from": "2026-12-03",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    },
+    {
+      "sku": "A12",
+      "field": "price",
+      "value": "以商品页为准",
+      "unit": "",
+      "condition": "直播间专属价",
+      "source_id": "S-TEST-12",
+      "source_quote": "A12 价格以商品页为准。【测试】主播口播稿 2026-12-03：A12 参数，待商品页/铭牌核验",
+      "valid_from": "2026-12-03",
+      "valid_to": "2026-12-31",
+      "speakable": true,
+      "status": "approved",
+      "verified_by": "测试",
+      "verified_at": "2026-12-03"
+    }
+  ],
+  "scripts": [
+    {
+      "sku": "A09",
+      "text": "【测试讲解】A09 整机自重七点六公斤，电池额定能量 74 Wh。数字和规格都以商品页和铭牌为准。"
+    },
+    {
+      "sku": "A09",
+      "text": "【测试讲解】A09 的电池可以按说明书拆下，充电大约三点五小时。拆装前请先关机。"
+    },
+    {
+      "sku": "A11",
+      "text": "【测试讲解】A11 整机自重八点九公斤，电池额定能量 99 Wh。数字和规格都以商品页和铭牌为准。"
+    },
+    {
+      "sku": "A11",
+      "text": "【测试讲解】A11 的电池同样可以拆下，原装充电器大约四小时充满。"
+    },
+    {
+      "sku": "A12",
+      "text": "刚进来的先别划走。总拖着箱子赶机场、逛景区，走到手酸肩疼的，看这个——能骑的电动行李箱。"
+    },
+    {
+      "sku": "A12",
+      "text": "它一个顶三样：行李箱、代步车、充电宝。ABS+PC 箱体，28 升，净重 9 公斤，黑灰橙粉四个颜色。"
+    },
+    {
+      "sku": "A12",
+      "text": "250W 电机，前 5.5 寸后 5 寸静音轮，标称时速 13 公里，续航 8 到 15 公里，最大承重 120 公斤。"
+    },
+    {
+      "sku": "A12",
+      "text": "36V、93.6Wh 电池，按所乘航司规定携带；满电约 2 到 3 小时，还能给手机应急充电。"
+    },
+    {
+      "sku": "A12",
+      "text": "TSA 海关锁，内部分层，14、15 寸电脑有专用插袋；机场、高铁站、景区短途，骑着就走。"
+    },
+    {
+      "sku": "A12",
+      "text": "今天直播间专属价，点关注、亮灯牌，扣“出行”，下单送收纳袋和充电线；颜色库存以购物车为准，拍下 48 小时发，箱体质保一年。想解放双腿的，点下方 1 号链接。"
+    }
+  ]
+}
