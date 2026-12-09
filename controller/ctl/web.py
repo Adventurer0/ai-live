@@ -33,6 +33,8 @@ ENGINE_BASE = os.environ.get("CTL_ENGINE", "http://127.0.0.1:8010")
 ENGINE_EXE = Path(os.environ.get("CTL_ENGINE_EXE", r"D:\DigiLive\tools\LocalEngine.exe"))
 ENGINE_VOICE_FILE = store.DATA / "engine-voice.txt"
 MAX_QUEUE = int(os.environ.get("CTL_MAX_QUEUE", "20"))
+# 软插播下回答要排在当前讲解句之后，寿命必须覆盖“等一整组连播播完”的最坏情况。
+ANSWER_TTL_SOFT = int(os.environ.get("CTL_ANSWER_TTL_SOFT", "240"))
 
 VOICES = [
     ("zh-CN-XiaoxiaoNeural", "晓晓 · 女声 · 自然"),
@@ -169,8 +171,14 @@ def answer_comment(payload):
     if action == "silent":
         store.inbox_mark(rid, "silent", result.get("reason", ""))
         return {"state": "silent", "reason": result.get("reason"), "event_id": event_id}
+    # 软插播要等当前讲解句说完，回答可能在队列里等到一整组连播播完（最长约 180 秒）；
+    # 仍用 30 秒寿命会让它没开口就被判 expired 丢掉，违背“不丢”。硬插播保持原值。
+    bcfg = store.config().get("break_in") or {}
+    soft_break = bool(bcfg.get("enabled")) and bool(bcfg.get("soft", True)) \
+        and source in ("screen", "wxlive")
     base = dict(sku=result.get("subject_sku") or card["sku"], card_epoch=card["card_epoch"],
-                catalog_version=store.catalog_version(), expires_seconds=30,
+                catalog_version=store.catalog_version(),
+                expires_seconds=ANSWER_TTL_SOFT if soft_break else 30,
                 evidence=result.get("evidence"))
     try:
         if action == "ask":
@@ -182,24 +190,26 @@ def answer_comment(payload):
     except BufferError:
         store.inbox_mark(rid, "rejected", "queue_full")
         raise
-    # 弹幕优先：来自画面字幕/视频号接收器的问题，打断正在播的讲解；答完由 playout 恢复循环。
-    bcfg = store.config().get("break_in") or {}
+    # 弹幕优先：来自画面字幕/视频号接收器的问题插到讲解前面；答完由 playout 恢复循环。
+    # soft=True 时不掐断当前句，等它自然播完再开口（配置 break_in.soft 控制）。
+    break_mode = ""
     if source in ("screen", "wxlive") and bcfg.get("enabled") and STATE is not None:
-        STATE.playout.break_in_for_answer()
-        result["break_in"] = True
+        STATE.playout.break_in_for_answer(soft=bool(bcfg.get("soft", True)))
+        break_mode = "soft" if bcfg.get("soft", True) else "hard"
     if action == "ask":
         store.inbox_mark(rid, "asked", result.get("reason", ""), utterance_id=utt["id"])
-        return {"state": "asked", "answer": result["spoken"], "utterance_id": utt["id"], "event_id": event_id}
+        return {"state": "asked", "answer": result["spoken"], "utterance_id": utt["id"],
+                "event_id": event_id, "break_in": break_mode}
     if action == "handoff":
         store.inbox_mark(rid, "handoff", result.get("reason", ""), sku=result.get("subject_sku"),
                          field=result.get("field"), utterance_id=utt["id"])
         return {"state": "handoff", "answer": result["spoken"], "reason": result.get("reason"),
-                "utterance_id": utt["id"], "event_id": event_id}
+                "utterance_id": utt["id"], "event_id": event_id, "break_in": break_mode}
     store.inbox_mark(rid, "answered", result.get("reason", ""), sku=result.get("subject_sku"),
                      field=result.get("field"), utterance_id=utt["id"])
     return {"state": "answered", "answer": result["spoken"], "sku": result.get("subject_sku"),
             "field": result.get("field"), "evidence": result.get("evidence"),
-            "utterance_id": utt["id"], "event_id": event_id}
+            "utterance_id": utt["id"], "event_id": event_id, "break_in": break_mode}
 
 
 def _wxlive_comment(room, text, nickname, event_id):
@@ -944,8 +954,13 @@ def _apply_model(part, payload):
 
 def _break_in_save(payload):
     enabled = bool(payload.get("enabled"))
-    store.config_update({"break_in": {"enabled": enabled}}, actor="operator")
-    return 200, {"ok": True, "break_in": {"enabled": enabled}}
+    patch = {"break_in": {"enabled": enabled}}
+    if "soft" in payload:
+        patch["break_in"]["soft"] = bool(payload.get("soft"))
+    store.config_update(patch, actor="operator")
+    cfg = store.config().get("break_in") or {}
+    return 200, {"ok": True, "break_in": {"enabled": bool(cfg.get("enabled")),
+                                          "soft": bool(cfg.get("soft", True))}}
 
 
 def _llm_save(payload):

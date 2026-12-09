@@ -378,6 +378,7 @@ function renderModels(s) {
     setVal('tts-voice', ttsc.voice || '');
     setVal('tts-format', ttsc.format || 'wav');
     $('break-in-enabled').checked = !!(c.break_in && c.break_in.enabled);
+    $('break-in-soft').checked = !(c.break_in && c.break_in.soft === false);
     modelsLoaded = true;
   }
   $('llm-key').placeholder = llm.api_key_set ? '已保存（留空不修改）' : '输入 API Key（本地服务可留空）';
@@ -709,8 +710,13 @@ $('btn-llm-save').onclick = () => act(async () => {
   return r;
 });
 $('btn-break-in').onclick = () => act(async () => {
-  const r = await api('/v1/break-in', {enabled: $('break-in-enabled').checked});
-  $('result').textContent = '弹幕优先：' + (r.break_in && r.break_in.enabled ? '已开启' : '已关闭') + '（视频号弹幕/画面字幕的问题会打断讲解，答完自动恢复）';
+  const r = await api('/v1/break-in', {
+    enabled: $('break-in-enabled').checked,
+    soft: $('break-in-soft').checked,
+  });
+  const b = r.break_in || {};
+  $('result').textContent = '弹幕优先：' + (b.enabled ? '已开启' : '已关闭')
+    + '（' + (b.soft ? '等当前这句说完再答，不掐断话术' : '立刻打断当前句') + '；答完自动恢复讲解）';
   modelsLoaded = false;
   return r;
 });

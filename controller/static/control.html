@@ -111,14 +111,18 @@
     </div>
     <div class="row" id="quick-comments"></div>
     <pre id="result">—</pre>
-    <h3>弹幕优先（打断讲解、答完自动恢复）</h3>
+    <h3>弹幕优先（答完自动恢复讲解）</h3>
     <div class="row">
       <label class="check"><input id="break-in-enabled" type="checkbox"> 视频号弹幕 / 画面字幕的问题优先回答</label>
+      <label class="check"><input id="break-in-soft" type="checkbox"> 等当前这句说完再答（不掐断话术）</label>
       <button id="btn-break-in">保存</button>
     </div>
-    <p class="hint">开启后：识别到弹幕问题时，正在播的讲解话术会被打断，先回答弹幕；回答结束后自动恢复循环讲解。
+    <p class="hint">开启后：识别到弹幕问题时，把回答插到讲解前面，回答结束后自动恢复循环讲解。
+      <b>勾选「等这句说完」</b>（推荐）：当前讲解句完整播完才开口，观众听不到半句被掐，
+      代价是回答要晚几秒——长连播时最多等一整个讲解句。<b>不勾选</b>：立刻打断当前句，
+      响应最快，但话术会被切在中间。两种方式回答都不会丢，多个观众同时提问按到达顺序逐条回答。
       规则能直接回答的（商品资料里有）直接答；答不上来的交给 LLM（需在“声音与大模型”里启用 LLM，并选择“自动”模式）。
-      手动输入的评论（manual）不会打断讲解，只有视频号弹幕和画面字幕来源会。</p>
+      手动输入的评论（manual）不会插播，只有视频号弹幕和画面字幕来源会。</p>
     <h3>最近收件箱</h3>
     <table>
       <thead><tr><th>时间</th><th>来源</th><th>事件 ID</th><th>内容</th><th>状态</th><th>原因 / 判定</th></tr></thead>

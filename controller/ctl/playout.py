@@ -13,6 +13,8 @@ from . import store, tts, edge_tts
 from .engine import EngineError
 
 LEASE_MAX_AGE = 45  # 舞台超过该秒数没有心跳，视为页面失联
+# 回答插播时等“当前这句”说完的上限：连播一组最长可到 180 秒，等不到就丢会违背“不丢”约定。
+ANSWER_WAIT_MAX = 200.0
 
 
 class Playout:
@@ -50,16 +52,30 @@ class Playout:
         self.voice = voice
         return self.voice
 
-    def break_in_for_answer(self):
-        """弹幕优先：打断正在播的讲解，并暂时停下自动补位；回答播完由 resume_script 恢复。"""
+    def break_in_for_answer(self, soft=None):
+        """弹幕优先：让回答插到讲解前面，回答播完由 resume_script 恢复循环。
+
+        soft=True（默认，按配置 break_in.soft 决定）：**不掐断**正在播的这一句，
+        让回答等它自然说完再开口（_play 里的 _wait_idle 会等到引擎安静）。
+        soft=False：老行为，立即打断当前句，观众最快听到回答但话术被切。
+        """
+        if soft is None:
+            soft = bool((store.config().get("break_in") or {}).get("soft", True))
         with self._submit_lock:
             if self.current and self.current.get("kind") in ("script", "script_batch"):
-                self._interrupt_current()
-                store.utterance_state(self.current["id"], "canceled", "break_in")
-                store.audit("playout.break_in", "system", f"{self.current['id'][:8]} script interrupted")
-                self.current = None
+                if not soft:
+                    self._interrupt_current()
+                    store.utterance_state(self.current["id"], "canceled", "break_in")
+                    store.audit("playout.break_in", "system", f"{self.current['id'][:8]} script interrupted")
+                    self.current = None
+                else:
+                    # 软插播：当前句留着播完。保留 _auto_pending，让这一句播完照常推进
+                    # 脚本游标——否则续播会从同一段重来，等于卡在原地。
+                    store.audit("playout.break_in_soft", "system",
+                                f"{self.current['id'][:8]} wait for sentence end")
+            if not soft:
+                self._auto_pending = None
             self._next_wav = None
-            self._auto_pending = None
             if self.loop:
                 self._resume_loop_after_answer = True
                 self.loop = False
@@ -383,7 +399,10 @@ class Playout:
                     return
             except EngineError:
                 pass  # 引擎未提供会话列表时以 /is_speaking 为准
-            if not self._wait_idle(sid):
+            # 回答/转人工要等讲解句自然说完（软插播）；连播一组最长可到 180 秒，
+            # 用短上限会把它判成 engine_busy 丢掉。讲解句自身仍用短上限防止卡死。
+            wait_cap = ANSWER_WAIT_MAX if utt["kind"] in ("answer", "handoff") else 10.0
+            if not self._wait_idle(sid, max_wait=wait_cap):
                 store.utterance_state(utt["id"], "canceled", "engine_busy" if not self.estop else "estop")
                 store.audit("utterance.canceled", "system", f"{utt['id'][:8]} engine_busy")
                 return

@@ -135,7 +135,9 @@ def _sentence(sku, f, field=None):
     elif field == "detach":
         body = f"{sku} 的电池{'可以拆下' if val.startswith(('可以', '能')) else '不能拆下'}。"
     elif field == "charging":
-        body = f"{sku} 用原装充电器充满大约需要 {val}。"
+        # val 里可能自带「约」（如「约 3.5小时」），再套「大约需要」会念成「大约需要 约 3.5小时」
+        lead = "" if val.startswith(("约", "大约")) else "大约需要 "
+        body = f"{sku} 用原装充电器充满{lead}{val}。"
     elif field == "range":
         body = f"{sku} 标称续航 {val}。"
     elif field == "load":

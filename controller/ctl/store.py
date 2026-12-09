@@ -329,9 +329,12 @@ DEFAULT_CONFIG = {
         "only_questions": True,
         "room": "rehearsal",
     },
-    # 弹幕优先：画面字幕/视频号弹幕的问题打断正在播的讲解，答完后自动恢复循环。
+    # 弹幕优先：画面字幕/视频号弹幕的问题插到正在播的讲解前面，答完后自动恢复循环。
+    # soft=True：等当前这句自然说完再开口，话术不被切断（现场听感最自然）；
+    # soft=False：立刻掐断当前句，响应最快但话术会被切半句。
     "break_in": {
         "enabled": True,
+        "soft": True,
     },
 }
 
@@ -569,9 +572,14 @@ def get_utterance(uid):
 
 
 def claim_utterance():
-    """取一条最急的待播，并原子地置为 dispatching。"""
+    """取一条最急的待播，并原子地置为 dispatching。
+
+    同一秒可能涌入多条弹幕，created_at 只到秒级会并列；再按 rowid 兜底，
+    保证「多观众同时提问」严格按到达顺序播放，不会因排序不稳定而乱序。
+    """
     def _run(conn):
-        row = conn.execute("SELECT * FROM utterance WHERE state='queued' ORDER BY priority DESC, created_at LIMIT 1").fetchone()
+        row = conn.execute("SELECT * FROM utterance WHERE state='queued' "
+                           "ORDER BY priority DESC, created_at, rowid LIMIT 1").fetchone()
         if not row:
             return None
         conn.execute("UPDATE utterance SET state='dispatching' WHERE id=?", (row["id"],))
