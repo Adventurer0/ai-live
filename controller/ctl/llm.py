@@ -21,7 +21,7 @@ def endpoint(base):
     return base + "/chat/completions"
 
 
-def _post(cfg, messages, timeout=30, max_tokens=260):
+def _post(cfg, messages, timeout=30, max_tokens=600):
     url = endpoint(cfg.get("base_url"))
     body = {
         "model": str(cfg.get("model") or ""),
@@ -58,7 +58,15 @@ def _post(cfg, messages, timeout=30, max_tokens=260):
         content = data["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError):
         raise LLMError("返回缺少 choices[0].message.content")
-    return str(content or "").strip()
+    text = str(content or "").strip()
+    if not text:
+        # 推理模型可能把 token 全花在 reasoning_content 上，正文为空。
+        choice = (data.get("choices") or [{}])[0] or {}
+        if choice.get("finish_reason") == "length":
+            raise LLMError("模型输出被 max_tokens 截断（思考占满额度，正文为空）；"
+                           "请调大 max_tokens 或换非推理模型")
+        raise LLMError("模型返回空内容")
+    return text
 
 
 def system_prompt(cfg):
@@ -114,7 +122,9 @@ def test(cfg):
         {"role": "system", "content": "你是接口连通性测试助手，只按要求输出，不要解释。"},
         {"role": "user", "content": "请只输出四个字：连接成功"},
     ]
-    out = _post(cfg, messages, timeout=25, max_tokens=60)
+    # 推理模型（如 deepseek-v4.1-flash）会先花 token 思考再出正文；
+    # max_tokens 给太小会全部耗在 reasoning_content 上、content 为空（finish_reason=length）。
+    out = _post(cfg, messages, timeout=25, max_tokens=300)
     if not out:
         raise LLMError("模型返回空内容（可能是推理模型把内容放在 reasoning_content；请换普通对话模型）")
     return {"ok": True, "reply": out, "latency_ms": int((time.time() - started) * 1000),

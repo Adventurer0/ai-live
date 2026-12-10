@@ -48,3 +48,12 @@ build/
 *.zip
 !04-原版安装包/.gitkeep
 *.tar.gz
+
+# Windows 保留设备名（错误重定向 > CON 的产物，不是文件）
+CON
+PRN
+AUX
+NUL
+COM1
+COM2
+LPT1
