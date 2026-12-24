@@ -43,7 +43,10 @@ def package_files(runtime, deps, version):
             raise ValueError("安装依赖与本次核准版本不符 " + name)
     prepare_runtime.check(ROOT / LOCAL)
     app = build_desktop.build()
+    standard = runtime is None
     base = release.manifest(ROOT, runtime, include_legacy=False)
+    if standard:
+        base["controller/tools/ffmpeg.exe"] = release.checked(ROOT, "controller/tools/ffmpeg.exe")
     files = {}
     avatars = release.LIVE + "/data/avatars/"
     for name, path in base.items():
@@ -53,16 +56,21 @@ def package_files(runtime, deps, version):
         if name.startswith(avatars) and name[len(avatars):].split("/")[0] not in AVATARS:
             continue
         files[name] = path
-    for avatar in AVATARS:
-        prefix = avatars + avatar + "/"
-        frames = [{n.rsplit("/", 1)[1].split(".")[0] for n in files if n.startswith(prefix + folder + "/")}
-                  for folder in ("full_imgs", "face_imgs")]
-        if not frames[0] or frames[0] != frames[1] or prefix + "coords.pkl" not in files:
-            raise ValueError("形象文件不完整 " + avatar)
-    yaml = release.LIVE + "/config.yaml"
-    files[yaml] = files[yaml].replace(b"avatar_id: wav2lip256_avatar1", b"avatar_id: model_1206")
-    if digest(files[release.LIVE + "/app.exe"]) != "b47ad77b6bc088847f0e67bf26d5a83218163d58cfaf3ed5b4fe3467b24599ae":
-        raise ValueError("引擎与本版适配器不匹配")
+    if standard:
+        if any(n.startswith(("tools/", "runtime/")) for n in files):
+            raise ValueError("独立版不能打入数字人运行时")
+        files["DigiLive.standard"] = b"Audio workspace\r\n"
+    else:
+        for avatar in AVATARS:
+            prefix = avatars + avatar + "/"
+            frames = [{n.rsplit("/", 1)[1].split(".")[0] for n in files if n.startswith(prefix + folder + "/")}
+                      for folder in ("full_imgs", "face_imgs")]
+            if not frames[0] or frames[0] != frames[1] or prefix + "coords.pkl" not in files:
+                raise ValueError("形象文件不完整 " + avatar)
+        yaml = release.LIVE + "/config.yaml"
+        files[yaml] = files[yaml].replace(b"avatar_id: wav2lip256_avatar1", b"avatar_id: model_1206")
+        if digest(files[release.LIVE + "/app.exe"]) != "b47ad77b6bc088847f0e67bf26d5a83218163d58cfaf3ed5b4fe3467b24599ae":
+            raise ValueError("引擎与本版适配器不匹配")
     for rel in release.tree(ROOT, LOCAL + "python"):
         if not PY_FILES.fullmatch(rel[len(LOCAL + "python/"):]):
             raise ValueError("未批准的 Python 文件 " + rel)
@@ -77,7 +85,7 @@ def package_files(runtime, deps, version):
     files["licenses/Node-LICENSE.txt"] = deps / "Node-LICENSE.txt"
     files["licenses/FFmpeg-GPL-3.0.txt"] = deps / "GPL-3.0.txt"
     files["Exit.ico"] = release.checked(ROOT, "controller/desktop/Exit.ico")
-    files["首次使用.txt"] = release.checked(ROOT, "controller/docs/首次使用.txt")
+    files["首次使用.txt"] = release.checked(ROOT, "controller/docs/独立工作台.txt" if standard else "controller/docs/首次使用.txt")
     files["商品点播与背景.txt"] = release.checked(ROOT, "controller/docs/商品点播与背景.txt")
     files["DigiLive.install"] = ("DigiLive Studio " + version + "\r\n").encode("ascii")
     return files
@@ -95,13 +103,14 @@ def item(name, source):
 def build(runtime, deps, out, compiler, version):
     if not re.fullmatch(r"\d{4}\.\d{1,2}\.\d{1,2}\.\d{1,4}", version):
         raise ValueError("使用年.月.日.修订号")
-    if any(root.parent == root or out.is_relative_to(root) for root in (ROOT, runtime, deps)):
+    if any(root.parent == root or out.is_relative_to(root) for root in (ROOT, runtime, deps) if root):
         raise ValueError("输出目录须与项目、依赖和引擎分开")
     files = package_files(runtime, deps, version)
     if len({n.casefold() for n in files}) != len(files):
         raise ValueError("安装文件名冲突")
     out.mkdir(parents=True, exist_ok=True)
-    stem = "DigiLive-Setup-" + version + "-x64"
+    standard = runtime is None
+    stem = ("DigiLive-Standard-Setup-" if standard else "DigiLive-Setup-") + version + "-x64"
     target = out / (stem + ".exe")
     if target.exists():
         raise FileExistsError(target)
@@ -120,6 +129,7 @@ def build(runtime, deps, out, compiler, version):
         listing.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
         print("已校验安装文件", len(lines), "个，开始编译", flush=True)
         subprocess.run([str(compiler), "-ni", "-q", "-o" + tmp, "-dBuildVersion=" + version,
+                        *(["-dStandardBuild=1"] if standard else []),
                         "-dWebRuntime=" + str(deps / WEB), "-dPayload=" + str(listing),
                         str(ROOT / "controller/desktop/DigiLive.iss")], check=True)
         binary = scratch / target.name
@@ -135,9 +145,12 @@ def build(runtime, deps, out, compiler, version):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("runtime", "deps", "compiler", "out"):
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--runtime", type=Path, help="完整版所需的授权引擎目录")
+    mode.add_argument("--standard", action="store_true", help="创建不含形象、权重和引擎的独立工作台")
+    for key in ("deps", "compiler", "out"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--version", required=True)
     opts = parser.parse_args()
-    build(opts.runtime.resolve(strict=True), opts.deps.resolve(strict=True), opts.out.resolve(),
+    build(None if opts.standard else opts.runtime.resolve(strict=True), opts.deps.resolve(strict=True), opts.out.resolve(),
           opts.compiler.resolve(strict=True), opts.version)

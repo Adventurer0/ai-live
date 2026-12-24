@@ -189,7 +189,12 @@ def run(channel, control):
         raise RuntimeError("8030 已被使用，请先退出旧控制器。未修改其口令或运行状态。") from exc
     with server:
         server.channel, server.control = channel, control
-        server.desktop = ManagedEngine(web.ENGINE_EXE, web.ROOT.parent / "logs")
+        mode = os.environ.get("DIGILIVE_WORKBENCH_OUTPUT")
+        if mode in ("audio", "external") and (web.ROOT.parent / "DigiLive.standard").is_file():
+            from .audio_output import LocalOutput
+            server.desktop = LocalOutput(mode)
+        else:
+            server.desktop = ManagedEngine(web.ENGINE_EXE, web.ROOT.parent / "logs")
         with _owned_engine(server.desktop):
             web._run_controller(server)
 

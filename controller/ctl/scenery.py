@@ -48,6 +48,9 @@ def default_folder():
 
 
 def validate_video(video):
+    if (os.environ.get("DIGILIVE_WORKBENCH_OUTPUT") in ("audio", "external")
+            and isinstance(video, dict) and video.get("mode") == "mix"):
+        raise ValueError("独立工作台支持单独背景窗口，人物合成需要配套引擎")
     if not isinstance(video, dict) or video.get("mode") not in ("window", "mix"):
         raise ValueError("请选择伴侣抠像或工作台合成")
     if str(video.get("folder") or "") == str(default_folder()):

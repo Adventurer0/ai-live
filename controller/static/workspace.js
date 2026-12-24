@@ -344,7 +344,7 @@ window.DigiDesktop = (() => {
     const banner=el('startup-status');
     const isStarting=desk?.running && !sample.health.engine_reachable && desk.uptime<120;
     const timeout=desk?.running && !sample.health.engine_reachable && !isStarting;
-    banner.hidden=!desk || (desk.running && !isStarting && !timeout && !desk.restarting);
+    banner.hidden=!desk || !!desk.output || (desk.running && !isStarting && !timeout && !desk.restarting);
     if(!banner.hidden) {
       const label=desk.restarting?'正在切换形象，请稍候…':isStarting?'正在加载数字人引擎 · '+desk.uptime+' 秒':
         timeout?'数字人加载超时，请检查运行日志或重新启动引擎。':'数字人引擎已退出，请到「数字人形象」重新启动。';
@@ -354,8 +354,26 @@ window.DigiDesktop = (() => {
       banner.querySelector('a').href=desk.running && !timeout?'#sec-system':'#sec-avatar';
       banner.querySelector('a').textContent=desk.running && !timeout?'检查输出':'查看形象';
     }
-    el('avatar-name').textContent=sample.state.config.avatar_id || '形象预览';
-    el('avatar-name').parentElement.title='已选择的形象缩略图，实际画面请在直播伴侣中确认';
+    if(desk?.output && document.body.dataset.output !== desk.output){
+      const local=desk.output==='audio';
+      document.body.dataset.output=desk.output;
+      el('standard-intro').hidden=false;
+      el('full-avatar').hidden=true;
+      el('standard-avatar').hidden=false;
+      el('exit-detail').textContent='停止本次排播并退出工作台。外部引擎由你管理。';
+      el('engine-label').textContent=local?'语音播放':'外部引擎';
+      el('output-label').textContent=local?'输出方式':'画面输出';
+      const mix=document.querySelector('input[name="sh-mode"][value="mix"]');
+      if(mix){mix.disabled=true;mix.closest('label').hidden=true}
+      if(!local){
+        el('standard-title').textContent='外部引擎模式';
+        el('standard-hint').textContent='连接本机 8010 端口。形象与引擎启停由你管理，先核对画面再开始讲解。';
+        el('standard-first').href='#sec-system';
+        el('standard-first').textContent='检查输出';
+      }
+    }
+    el('avatar-name').textContent=desk?.output==='audio'?'本机语音':desk?.output==='external'?'自有引擎':sample.state.config.avatar_id || '形象预览';
+    el('avatar-name').parentElement.title=desk?.output?'查看如何接入自己的数字人引擎':'已选择的形象缩略图，实际画面请在直播伴侣中确认';
     if(!ready){
       ready=true;
       if(bridge) document.body.classList.add('native-studio');

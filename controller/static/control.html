@@ -68,10 +68,14 @@
   <a id="sh-live" href="#sec-switch" class="notice" hidden></a>
   <section id="sec-live">
     <div class="indicators panel">
-      <a href="#sec-system"><i data-icon="cpu"></i><div>数字人引擎<strong id="p-engine">检测中</strong></div></a>
-      <a href="#sec-system"><i data-icon="camera"></i><div>画面输出<strong id="p-stage">检测中</strong></div></a>
+      <a href="#sec-system"><i data-icon="cpu"></i><div><span id="engine-label">数字人引擎</span><strong id="p-engine">检测中</strong></div></a>
+      <a href="#sec-system"><i data-icon="camera"></i><div><span id="output-label">画面输出</span><strong id="p-stage">检测中</strong></div></a>
       <a href="#sec-danmaku"><i data-icon="bubble"></i><div>弹幕接收<strong id="p-receiver">检测中</strong></div></a>
       <a href="#sec-switch"><i data-icon="box"></i><div>当前商品<strong id="p-card">未选择</strong></div></a>
+    </div>
+    <div class="standard-intro" id="standard-intro" hidden>
+      <div><strong id="standard-title">本机语音模式</strong><p id="standard-hint">可直接试听、讲解和回答弹幕。本模式不输出数字人画面。</p></div>
+      <a href="#sec-models" data-icon="mic" id="standard-first">试听声音</a>
     </div>
     <div class="live-grid">
       <article class="panel player">
@@ -552,6 +556,18 @@
   </section>
 
   <section id="sec-avatar" class="wide">
+    <article id="standard-avatar" hidden>
+      <h2 data-icon="camera">使用自己的数字人引擎</h2>
+      <p>独立工作台自带语音播放和单独的商品背景窗口。需要人物画面时，请准备与 LiveTalking 兼容的本机引擎和已获授权的形象。</p>
+      <ol class="standard-steps">
+        <li>保存编辑内容，选择「全部退出」，确认原控制器已关闭。</li>
+        <li>在自己的引擎中选择形象并启动虚拟摄像头输出，确认本机 8010 端口由该引擎使用。</li>
+        <li>从 Windows 开始菜单启动「DigiLive 连接本机引擎」。工作台将向这个引擎发送讲稿和回答语音，退出时引擎仍由你管理。</li>
+        <li>在直播伴侣核对虚拟摄像头、声音和背景。回到本机语音模式时，先全部退出，再用桌面快捷方式打开。</li>
+      </ol>
+      <p class="hint">使用本机播放时，无需显卡模型或虚拟摄像头。没有画面输出时可先到「声音与大模型」试听或用「无声试答」检查问答内容。</p>
+    </article>
+    <div id="full-avatar">
     <h2 data-icon="user">数字人形象</h2>
     <p class="hint">形象由 LiveTalking 的 <code>data/avatars/</code> 目录提供。选择后需要“重启引擎应用形象”，等待虚拟摄像头恢复或重新打开 WebRTC 舞台。生成任务在引擎里跑，完成后刷新列表即可看到。</p>
     <div class="row">
@@ -597,6 +613,7 @@
       <thead><tr><th>任务 ID</th><th>形象</th><th>模型</th><th>进度</th><th>状态</th><th>信息</th></tr></thead>
       <tbody id="avatar-tasks-body"></tbody>
     </table>
+    </div>
   </section>
 
   <section id="sec-models" class="wide">
@@ -690,7 +707,7 @@
       <div><h2 data-icon="tray">桌面工作台</h2><p class="hint">最小化会隐藏到托盘。双击托盘图标或再次启动即可恢复。选择直接全部退出后，关闭窗口会立即结束当前讲解和接收。</p></div>
       <label>关闭窗口时<select id="close-behavior"><option value="0">每次询问</option><option value="1">隐藏到托盘</option><option value="2">直接全部退出（停止播报）</option></select></label>
     </div>
-    <h2 data-icon="camera">画面输出</h2>
+    <h2 data-icon="camera">播放与画面输出</h2>
     <p id="output-note"></p>
     <div class="row" id="stage-tools">
       <button id="btn-open-stage" class="primary">打开 WebRTC 舞台</button>
@@ -753,7 +770,7 @@
   <p id="close-info"></p>
   <div id="close-choices">
     <button id="close-hide" class="choice" data-icon="tray"><span>隐藏到托盘<small>保留画面，讲解和问答继续运行</small></span></button>
-    <button id="close-all" class="choice" data-icon="power"><span>全部退出<small>停止本次排播，关闭数字人引擎与控制器</small></span></button>
+    <button id="close-all" class="choice" data-icon="power"><span>全部退出<small id="exit-detail">停止本次排播，关闭数字人引擎与控制器</small></span></button>
     <label class="check"><input id="close-remember" type="checkbox">记住选择，可在托盘菜单或「输出与系统」修改</label>
   </div>
   <div class="dialog-actions" id="close-confirm" hidden><button data-dismiss>返回工作台</button><button id="exit-anyway" class="danger">确认全部退出</button></div>

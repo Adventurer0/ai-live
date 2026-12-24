@@ -57,7 +57,8 @@ class HeadlessStage:
         except EngineError:
             return None
         for item in items:
-            if item.get("transport") == "virtualcam":
+            audio = getattr(self.engine, "mode", None) == "audio" and item.get("transport") == "audio"
+            if audio or item.get("transport") == "virtualcam":
                 sid = item.get("sessionid")
                 return str(sid) if sid is not None and sid != "" else None
         return ""
@@ -99,7 +100,7 @@ class HeadlessStage:
             lease = str(uuid.uuid4())
             store.stage_set(sessionid=sid, epoch=epoch, state="live", lease_id=lease)
             self._sid, self._lease = sid, lease
-        store.audit("stage.headless", "system", f"virtualcam 直出会话 {sid[:8]} 登记为舞台")
+        store.audit("stage.headless", "system", f"直出会话 {sid[:8]} 登记为舞台")
 
     def _retire(self):
         if not self._lease:

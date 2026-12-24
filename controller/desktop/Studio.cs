@@ -47,9 +47,11 @@ namespace DigiLive {
         // 安装版独立使用自己的配置、登录目录和退出事件，不能误关原来的工作台。
         static readonly string HomeDir=AppDomain.CurrentDomain.BaseDirectory;
         static readonly bool Installed=File.Exists(Path.Combine(HomeDir,"DigiLive.install"));
-        static readonly string WorkEvent=Installed ? @"Local\DigiLive.Installed.8030" : @"Local\DigiLive.Workspace.8030";
+        static readonly bool Standard=Installed && File.Exists(Path.Combine(HomeDir,"DigiLive.standard"));
+        static bool useExternal;
+        static readonly string WorkEvent=Standard ? @"Local\DigiLive.Standard.8030" : Installed ? @"Local\DigiLive.Installed.8030" : @"Local\DigiLive.Workspace.8030";
         readonly string profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "DigiLive",Installed ? "Studio-Installed" : "Studio");
+            "DigiLive",Standard ? "Studio-Standard" : Installed ? "Studio-Installed" : "Studio");
         readonly string root, python;
         readonly WebView2 view = new WebView2();
         readonly Label status = new Label();
@@ -97,15 +99,16 @@ namespace DigiLive {
                     catch(WaitHandleCannotBeOpenedException) { }
                     return;
                 }
+                useExternal=Standard && args.Length==1 && args[0]=="--external";
                 var local=Path.Combine(HomeDir,@"build\local-runtime\python\python.exe");
-                if(!File.Exists(local) || !File.Exists(Path.Combine(HomeDir,@"tools\LocalEngine.exe"))) {
+                if(!File.Exists(local) || (!Standard && !File.Exists(Path.Combine(HomeDir,@"tools\LocalEngine.exe")))) {
                     MessageBox.Show("工作台组件不完整，请重新运行安装程序修复。","DigiLive");
                     return;
                 }
                 args=new[]{HomeDir,local};
             }
             bool first;
-            using(var running=Installed ? new Mutex(false,@"Local\DigiLive.Studio.Installed.Running") : null)
+            using(var running=Installed ? new Mutex(false,Standard ? @"Local\DigiLive.Studio.Standard.Running" : @"Local\DigiLive.Studio.Installed.Running") : null)
             using(var activate=new EventWaitHandle(false,EventResetMode.AutoReset,WorkEvent,out first)) {
                 if(!first){ activate.Set(); return; }
                 try {
@@ -135,7 +138,7 @@ namespace DigiLive {
             Directory.CreateDirectory(profile);
             Directory.CreateDirectory(Path.Combine(root,"logs"));
             Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            Text="DigiLive   ·   数字人直播工作台";
+            Text=Standard ? (useExternal ? "DigiLive   ·   外部引擎" : "DigiLive   ·   独立工作台") : "DigiLive   ·   数字人直播工作台";
             BackColor=Bg; ForeColor=Ink; Font=new Font("Microsoft YaHei UI",10f);
             StartPosition=FormStartPosition.CenterScreen;
             var screen=Screen.PrimaryScreen.WorkingArea;
@@ -145,7 +148,7 @@ namespace DigiLive {
             view.Dock=DockStyle.Fill; view.DefaultBackgroundColor=Bg; view.Visible=false;
             status.Dock=DockStyle.Fill; status.TextAlign=ContentAlignment.MiddleCenter;
             status.ForeColor=Mint; status.Font=new Font("Microsoft YaHei UI",14f);
-            status.Text="DigiLive\r\n\r\n正在准备工作台和数字人引擎…";
+            status.Text=Standard ? "DigiLive\r\n\r\n正在启动独立工作台…" : "DigiLive\r\n\r\n正在准备工作台和数字人引擎…";
             Controls.Add(view); Controls.Add(status);
             var menu=new ContextMenuStrip();
             menu.Items.Add("打开直播工作台",null,(o,e)=>Restore());
@@ -261,7 +264,7 @@ namespace DigiLive {
         }
         async Task StartStudio() {
             try {
-                var start=new ProcessStartInfo(python,"-B -u -X utf8 -m "+(Installed ? "ctl.installed" : "ctl.desktop")) {
+                var start=new ProcessStartInfo(python,"-B -u -X utf8 -m "+(Installed ? "ctl.installed"+(useExternal ? " --external" : "") : "ctl.desktop")) {
                     WorkingDirectory=Path.Combine(root,"controller"),UseShellExecute=false,CreateNoWindow=true,
                     RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
                     StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8

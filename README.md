@@ -2,7 +2,13 @@
 
 DigiLive 是一套 Windows 本地直播控制台。它管理商品资料和话术，从已登录的视频号助手接收结构化评论，安排数字人讲解、回答和续播。操作员在视频号直播伴侣中管理开播、推流和结束。
 
-**本仓库提供源码、测试与使用说明。** 数字人引擎、权重、形象、用户视频、正式讲稿、密钥、微信登录数据和 Windows 安装包均需另行准备。只想查看逻辑或运行离线测试时，无需登录微信或准备完整引擎。
+**[下载 Windows 独立工作台](https://github.com/Adventurer0/ai-live/releases)** · [独立版使用说明](controller/docs/独立工作台.txt)
+
+在 Releases 的 Assets 下下载 `DigiLive-Standard-Setup-…-x64.exe`，双击安装。Windows 10/11 x64 需 .NET Framework 4.8。安装包自带 Python、Node.js、FFmpeg 和 WebView2 离线安装组件。GitHub 自动提供的 Source code 压缩包仅供开发使用。
+
+独立版启动后即可编辑话术、做无声试答、用 Windows 默认音频设备播放讲解。先到「商品切换」将 A11 设为演练卡，再到「弹幕接入」试问“这款箱子充满电需要多久”。试听可使用在线服务或本机已安装的中文音色。接收真实评论需登录内置助手，模型接口与密钥需自行配置。
+
+**需要数字人画面时**，请准备自己的兼容 LiveTalking 引擎和形象。完全退出独立工作台，启动自己的本机引擎（端口 `8010`），再从 Windows 开始菜单打开「DigiLive 连接本机引擎」。独立版不包含真人形象、模型权重、数字人引擎、个人资料或登录信息。
 
 [工作台指南](controller/docs/桌面工作台.md) · [商品点播与背景](controller/docs/商品点播与背景.txt) · [控制器与 API](controller/README.md) · [安装包构建](controller/docs/安装包构建.md)
 
@@ -34,7 +40,7 @@ node controller/tests/ui_import.cjs
 node controller/tests/ui_showcase.cjs
 ```
 
-## 从源码启动桌面端
+## 从源码启动带数字人引擎的桌面端
 
 1. 准备 Windows x64、.NET Framework 4.8、WebView2 Runtime、Python 3.10 以上、Node.js 和 FFmpeg。首次构建会获取并校验指定版本的 WebView2 SDK。离线构建可用 `python controller/tools/build_desktop.py --package <SDK文件>`。
 2. 另行准备授权的 DigiLive 兼容引擎目录及形象。需要 `tools/LocalEngine.exe`、相应的 Python 适配文件和 `runtime/livetalking-v2.0.1` 下的运行时与模型。虚拟摄像头和声音线路分别配置。以下目录仅为示例。
@@ -76,5 +82,5 @@ python -B -X utf8 controller/tools/install_engine_patch.py --tools (Split-Path -
 
 - 使用远程模型时，问题及必要资料可能发往配置的服务。整篇 AI 导入会发送原文，本地分段可离线处理。在线语音服务可能收到口播文字。启用前请核对数据范围。
 - 请保护 `controller/data`、登录目录、模型密钥、直播评论、日志和个人素材。分享代码前请核对文件清单，不要打包整个运行目录。
-- [首次使用](controller/docs/首次使用.txt) 面向已取得安装程序的用户。[构建说明](controller/docs/安装包构建.md) 记录了外部依赖与验证步骤。`.\pack.ps1 -Plan -SourcesOnly` 可预览源码包清单。
+- [独立版使用说明](controller/docs/独立工作台.txt) 和 [完整版首次使用](controller/docs/首次使用.txt) 分别对应两种安装包。[构建说明](controller/docs/安装包构建.md) 记录了外部依赖与验证步骤。`.\pack.ps1 -Plan -SourcesOnly` 可预览源码包清单。
 - 本仓库未附开源许可证。引擎、形象、音视频和第三方组件需按各自授权使用和分发。

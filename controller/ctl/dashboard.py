@@ -61,7 +61,7 @@ class EngineProbe:
             if str(item.get("sessionid")) != sid:
                 continue
             transport = item.get("transport")
-            if transport not in ("virtualcam", "webrtc"):
+            if transport not in ("virtualcam", "webrtc", "audio"):
                 transport = ""
             speaking = item.get("speaking")
             if not isinstance(speaking, bool):

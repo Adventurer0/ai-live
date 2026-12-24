@@ -705,7 +705,7 @@ def _reconcile_stage():
 
 
 def _health():
-    out = {"ok": True, "engine": ENGINE_BASE, "catalog_version": store.catalog_version(),
+    out = {"ok": True, "engine": getattr(STATE.engine, "base", ENGINE_BASE), "catalog_version": store.catalog_version(),
            "mode": MODE, "card_mode": CARD_MODE, "run": store.run_state()}
     try:
         out["engine_reachable"] = STATE.engine.ping()
@@ -1386,6 +1386,8 @@ def _avatar_select(payload):
 
 
 def _avatar_tasks():
+    if getattr(getattr(STATE, "desktop", None), "mode", None) in ("audio", "external"):
+        return 200, {"tasks": []}
     raw = avatars.list_tasks(ENGINE_BASE)
     tasks = []
     if isinstance(raw, dict):
@@ -1396,6 +1398,8 @@ def _avatar_tasks():
 
 
 def _avatar_generate(raw, content_type):
+    if getattr(getattr(STATE, "desktop", None), "mode", None) in ("audio", "external"):
+        return 409, {"error": "独立工作台请在自己的数字人引擎中管理形象"}
     out = avatars.generate(ENGINE_BASE, raw, content_type)
     return 202, out
 
@@ -1507,7 +1511,14 @@ def _run_controller(httpd):
     STATE.desktop = getattr(httpd, "desktop", None)
     STATE.notify_feed = getattr(httpd, "notify_feed", None)
     STATE.warm_replies = _warm_replies
-    STATE.engine = Engine(ENGINE_BASE)
+    if getattr(STATE.desktop, "mode", None) == "audio":
+        STATE.engine = STATE.desktop
+        # 该安装有自己的数据库。异常退出后不能继承旧播放器的租约。
+        stale = store.stage_get()
+        if stale.get("sessionid"):
+            store.stage_release_observed(stale)
+    else:
+        STATE.engine = Engine(ENGINE_BASE)
     STATE.dashboard_probe = dashboard.EngineProbe(STATE.engine)
     STATE.playout = Playout(STATE.engine, room_id=ROOM,
                           voice=store.config().get("voice_id") or VOICE, mode=MODE, card_mode=CARD_MODE)
@@ -1519,6 +1530,8 @@ def _run_controller(httpd):
     STATE.playout.start()
     from .headless import HeadlessStage
     STATE.headless = HeadlessStage(STATE.engine)
+    if getattr(STATE.desktop, "mode", None) == "audio":
+        STATE.headless._tick()
     STATE.headless.start()
     print("无浏览器舞台守护已启动：引擎 virtualcam 直出时自动登记舞台并续租")
     dcfg = store.config().get("danmaku") or {}

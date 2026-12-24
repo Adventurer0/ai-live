@@ -189,7 +189,8 @@ const Studio = (() => {
 
   function render(s, h, inbox, dm, desktop) {
     const v = describe(s,h,desktop), p = s.playout, card = s.card;
-    const out = !v.valid ? (v.virtual ? '等待直出登记' : '未就绪') : v.virtual ? '虚拟摄像头' : h.transport === 'webrtc' ? 'WebRTC 舞台' : '会话已登记';
+    const localAudio = desktop?.output === 'audio';
+    const out = localAudio && v.valid ? '本机播放' : !v.valid ? (v.virtual ? '等待直出登记' : '未就绪') : v.virtual ? '虚拟摄像头' : h.transport === 'webrtc' ? 'WebRTC 舞台' : '会话已登记';
     $('mode').textContent = s.mode === 'rehearsal' ? '本机演练' : '直播模式';
     $('room-name').textContent = s.room;
     $('p-engine').textContent = h.engine_reachable == null ? '检测中' : h.engine_reachable ? '已连接' : '未连接';
@@ -240,12 +241,14 @@ const Studio = (() => {
     $('btn-loop-on').disabled = !v.canStart;
     $('btn-loop-off').hidden = !p.loop && !v.onBreak;
     $('btn-skip').disabled = !p.current || v.stopped || v.held;
-    $('stage-tools').hidden = v.virtual;
-    $('output-note').textContent = v.virtual
+    $('stage-tools').hidden = v.virtual || localAudio;
+    $('output-note').textContent = localAudio
+      ? '讲解和回答由 Windows 默认播放设备输出。请在伴侣中单独选择音频来源。需要数字人画面时，请查看「数字人形象」。'
+      : v.virtual
       ? '引擎通过虚拟摄像头直出。请在直播伴侣选择 OBS Virtual Camera，并单独检查音频源。'
       : '虚拟摄像头模式会自动登记。仅使用 WebRTC 时需要打开舞台或生成浏览器源链接。';
-    $('btn-open-stage').disabled = h.engine_reachable !== true;
-    $('btn-copy-stage').disabled = h.engine_reachable !== true;
+    $('btn-open-stage').disabled = localAudio || h.engine_reachable !== true;
+    $('btn-copy-stage').disabled = localAudio || h.engine_reachable !== true;
     $('btn-release-stage').disabled = !s.stage.sessionid;
     messages(inbox,s.queue);
   }

@@ -2,6 +2,8 @@
 
 本机控制器管理商品资料、问答、视频号评论接入和数字人排播，通过 LiveTalking 输出虚拟摄像头或 WebRTC 舞台画面。桌面版支持按本场授权执行微信小店讲解卡切换、按链接报价、排队短讲和返回原稿。自动切卡依赖内置助手实际提供的讲解控件。手机端的显示和声音需在彩排核对。
 
+从 [Releases](https://github.com/Adventurer0/ai-live/releases) 下载 Windows 安装程序的用户请先看 [独立工作台](docs/独立工作台.txt)。独立版默认通过 Windows 音频设备播放，连接已有的本机引擎时才需要单独准备数字人环境。
+
 **日常操作请看 [桌面工作台](docs/桌面工作台.md)**。待机画面和观众问答的复验方法见 [彩排指南](docs/修复与复验-20261220.md)。架构、旧版接口和开发背景见 [开发文档](docs/开发文档.md)。
 
 ## 1. 目录
@@ -15,6 +17,7 @@ controller/
 │  ├─ interaction.py # 回答范围、每款预设和本机互动
 │  ├─ realtime.py  # 限制模型与备用语音请求的等待时间
 │  ├─ engine.py    # LiveTalking 客户端（/human /is_speaking /interrupt_talk /offer）
+│  ├─ audio_output.py # 独立工作台的 Windows 播放与打断
 │  ├─ playout.py   # 单线程排播器：播前复核、串行提交、急停、循环补位
 │  ├─ web.py       # HTTP API + 控制台/舞台静态页
 │  └─ main.py      # 入口

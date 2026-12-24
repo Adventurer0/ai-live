@@ -393,6 +393,12 @@ class Playout:
             if not external and (not sid or stage.get("state") != "live"):
                 return 409, {"error": "舞台未连接，请先打开舞台再试听"}
         audio = tts.synthesize(cfg["tts"], text) if external else None
+        if not external and getattr(self.engine, "mode", None) == "audio":
+            wav, _duration = self._answer_audio(text, cfg.get("voice_id") or self.voice)
+            if not wav:
+                return 409, {"error": "未生成试听语音，请检查网络或 Windows 中文语音。"}
+            audio = {"wav": wav, "bytes": len(wav)}
+            external = True
         info = {"ok": True, "provider": "tts" if external else "engine", "played": False,
                 **({k: v for k, v in audio.items() if k != "wav"} if audio else {"bytes": 0})}
         with self._send_lock:
@@ -728,9 +734,9 @@ class Playout:
         stage = store.stage_get()
         return stage.get("sessionid") == sessionid and (epoch is None or int(stage.get("session_epoch") or 0) == int(epoch))
 
-    def _answer_audio(self, text):
+    def _answer_audio(self, text, override_voice=None):
         """在提交锁外准备回答。缓存未命中时可能联网，急停不能排在合成之后。"""
-        voice = self.voice
+        voice = override_voice or self.voice
         previous, retry_at = self._voice_retry
         try:
             # 网络短暂不可用时仍首选对应音色的成品。只有备用语音本身可用才跳过重试。
@@ -801,7 +807,7 @@ class Playout:
         voice = self.voice
         if script:
             audio, duration = self._script_audio(utt, stage)
-            if audio is None and utt.get("sku") in self._segments:
+            if audio is None and (utt.get("sku") in self._segments or getattr(self.engine, "mode", None) == "audio"):
                 audio, duration = self._answer_audio(utt["text"])
         elif prepared and prepared[0] == voice:
             _, audio, duration = prepared
