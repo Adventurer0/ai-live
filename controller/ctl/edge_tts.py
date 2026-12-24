@@ -10,6 +10,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -21,12 +22,20 @@ CACHE = ROOT / "data" / "preload"
 def _resolve_node():
     """定位 node 可执行文件。
 
-    查找顺序：环境变量 DIGILIVE_NODE → PATH 里的 node → 直接返回 "node" 交给系统解析。
-    不写死本机绝对路径，换机器不用改代码。
+    查找顺序：环境变量 DIGILIVE_NODE → 已知安装位置 → PATH 里的 node → 返回 "node"。
+    桌面入口可指定随应用准备的 Node，其他环境优先使用显式配置。
     """
     env = os.environ.get("DIGILIVE_NODE")
     if env and Path(env).exists():
         return Path(env)
+    candidates = [
+        Path.home() / ".dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node.exe",
+        Path(r"C:\Program Files\nodejs\node.exe"),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/nodejs/node.exe",
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return cand
     for name in ("node.exe", "node"):
         found = shutil.which(name)
         if found:
@@ -59,6 +68,43 @@ def available():
     # NODE 可能是解析到的绝对路径，也可能是兜底的 "node"（交给系统 PATH 解析）。
     node_ok = NODE.exists() or (not NODE.is_absolute() and shutil.which(str(NODE)) is not None)
     return node_ok and SCRIPT.exists()
+
+
+_ffmpeg_cache = []
+
+
+def _ffmpeg_path():
+    """找一个能用的 ffmpeg：环境变量 → tools/ffmpeg.exe → imageio-ffmpeg → 空。"""
+    if _ffmpeg_cache:
+        return _ffmpeg_cache[0]
+    found = ""
+    env = os.environ.get("DIGILIVE_FFMPEG")
+    if env and Path(env).exists():
+        found = env
+    elif (TOOLS / "ffmpeg.exe").exists():
+        found = str(TOOLS / "ffmpeg.exe")
+    else:
+        try:
+            import imageio_ffmpeg  # 只在需要解码 mp3 时才依赖它
+
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+            if exe and Path(exe).exists():
+                found = exe
+        except Exception:
+            found = ""
+    _ffmpeg_cache.append(found)
+    return found
+
+
+def _child_env():
+    """把 node / python / ffmpeg 的实际位置传给 synth2.mjs，免得它只能靠 PATH 猜。"""
+    env = dict(os.environ)
+    env["DIGILIVE_NODE"] = str(NODE)
+    env["DIGILIVE_PYTHON"] = sys.executable
+    ffmpeg = _ffmpeg_path()
+    if ffmpeg:
+        env["DIGILIVE_FFMPEG"] = ffmpeg
+    return env
 
 
 def _trim(path, threshold=600, pad=800):
@@ -101,6 +147,19 @@ def wav_duration(path):
     return max(0.0, (size - 44) / 32000.0)
 
 
+def cached(text, voice):
+    """仅读取已经完成的合成，丢失或空文件一律视为未命中。"""
+    key = (voice, text.strip())
+    with _lock:
+        current = _mem.get(key)
+    path = Path(current[0]) if current else cache_path(key[1], voice)
+    if path.is_file() and path.stat().st_size > 44:
+        return current or (str(path), wav_duration(path))
+    with _lock:
+        _mem.pop(key, None)
+    return None
+
+
 def synthesize(text, voice, timeout=90):
     """同步合成；命中缓存立即返回。返回 (path, duration)。"""
     text = (text or "").strip()
@@ -108,38 +167,37 @@ def synthesize(text, voice, timeout=90):
         raise EdgeTTSError("文本为空")
     voice = (voice or "zh-CN-XiaoxiaoNeural").strip()
     key = (voice, text)
-    with _lock:
-        if key in _mem:
-            return _mem[key]
+    cached_result = cached(text, voice)
+    if cached_result:
+        return cached_result
     path = cache_path(text, voice)
-    if path.exists() and path.stat().st_size > 44:
-        _trim(path)
-        out = (str(path), wav_duration(path))
-        with _lock:
-            _mem[key] = out
-        return out
     if not available():
         raise EdgeTTSError("缺少 Node 或 tools/synth2.mjs")
     # 输出到临时文件，成功后原子替换，避免半成品被上传。
-    tmp = path.with_suffix(".tmp.wav")
-    proc = subprocess.run(
-        [str(NODE), str(SCRIPT), "--voice", voice, "--text", text, "--out", str(tmp)],
-        cwd=str(TOOLS),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size <= 44:
-        detail = (proc.stdout or b"").decode("utf-8", "replace")[-300:] + (proc.stderr or b"").decode("utf-8", "replace")[-300:]
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise EdgeTTSError(f"合成失败({proc.returncode})：{detail.strip()}")
-    os.replace(tmp, path)
-    _trim(path)
+    tmp = path.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp.wav")
+    try:
+        proc = subprocess.run(
+            [str(NODE), str(SCRIPT), "--voice", voice, "--text", text, "--out", str(tmp)],
+            cwd=str(TOOLS),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            env=_child_env(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size <= 44:
+            detail = (proc.stdout or b"").decode("utf-8", "replace")[-300:] + (proc.stderr or b"").decode("utf-8", "replace")[-300:]
+            raise EdgeTTSError(f"合成失败({proc.returncode})：{detail.strip()}")
+        _trim(tmp)
+        os.replace(tmp, path)
+    finally:
+        # 网络或转码超时不能留下半成品。只清理本进程、本线程的临时文件。
+        for partial in (tmp, tmp.with_suffix(".tmp.mp3")):
+            try:
+                partial.unlink(missing_ok=True)
+            except OSError:
+                pass
     out = (str(path), wav_duration(path))
     with _lock:
         _mem[key] = out

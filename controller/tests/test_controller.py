@@ -46,6 +46,8 @@ def wait_for(fn, timeout=12, interval=0.2):
 class FakeEngine:
     def __init__(self):
         self.calls = []
+        self.audios = []
+        self.spoken_audio = []
         self.speaking_until = 0.0
         outer = self
 
@@ -66,13 +68,34 @@ class FakeEngine:
 
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(n) or b"{}")
+                raw = self.rfile.read(n) if n else b""
+                ctype = self.headers.get("Content-Type") or ""
+                if self.path == "/humanaudio" or "multipart/form-data" in ctype:
+                    body = raw
+                else:
+                    body = json.loads(raw or b"{}")
                 if self.path == "/offer":
                     return self._json({"sdp": "v=0\r\n", "type": "answer", "sessionid": 9001})
                 if self.path == "/human":
                     outer.calls.append(body)
                     duration = min(2.5, max(0.8, len(body.get("text", "")) * 0.04))
                     outer.speaking_until = time.time() + duration
+                    return self._json({"code": 0, "msg": "ok"})
+                if self.path == "/humanaudio":
+                    # Local edge_tts uploads a whole WAV through multipart. The real
+                    # engine speaks for the audio duration; mirror that here, otherwise
+                    # playout thinks nothing was said and waits until the answer expires.
+                    size = len(body) if isinstance(body, bytes) else 0
+                    outer.audios.append(size)
+                    if isinstance(body, bytes):
+                        mark = b'name="text"'
+                        idx = body.find(mark)
+                        if idx >= 0:
+                            head = body.find(b"\r\n\r\n", idx) + 4
+                            tail = body.find(b"\r\n", head)
+                            outer.spoken_audio.append(
+                                body[head:tail].decode("utf-8", "replace"))
+                    outer.speaking_until = time.time() + min(2.5, max(0.8, size / 32000.0))
                     return self._json({"code": 0, "msg": "ok"})
                 if self.path == "/is_speaking":
                     return self._json({"code": 0, "data": time.time() < outer.speaking_until})
@@ -87,6 +110,16 @@ class FakeEngine:
 
     def texts(self):
         return [c.get("text", "") for c in self.calls]
+
+    def spoken(self):
+        """All text that reached the engine.
+
+        Answer speech is synthesized locally (edge_tts) and uploaded through
+        /humanaudio, so /human calls alone no longer cover what was spoken.
+        The uploaded WAV carries no text, so the controller also sends the
+        sentence as a multipart field named "text".
+        """
+        return self.texts() + list(self.spoken_audio)
 
 
 def raw_call(method, url, body=None, headers=None, timeout=5):
@@ -109,12 +142,16 @@ class IntegrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
         cls.engine = FakeEngine()
+        cls.addClassCleanup(cls.engine.httpd.server_close)
+        cls.addClassCleanup(cls.engine.httpd.shutdown)
         cls.port = 18030
         cls.base = f"http://127.0.0.1:{cls.port}"
         env = dict(os.environ)
         env.update({
             "CTL_DB": str(Path(cls.tmp.name) / "t.db"),
+            "CTL_DATA": cls.tmp.name,
             "CTL_ENGINE": f"http://127.0.0.1:{cls.engine.port}",
             "CTL_PORT": str(cls.port),
             "CTL_ROOM": "rehearsal",
@@ -126,19 +163,31 @@ class IntegrationTest(unittest.TestCase):
         cls.proc = subprocess.Popen([PY, "-m", "ctl.main", "--port", str(cls.port)],
                                     cwd=str(ROOT), env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        wait_for(lambda: call("GET", cls.base + "/health")[0] == 200, timeout=25)
+        # 即使健康检查失败、setUpClass 未完成，也要回收测试控制器。
+        cls.addClassCleanup(cls._stop_controller)
+
+        def ready():
+            if cls.proc.poll() is not None:
+                raise RuntimeError(f"测试控制器启动失败，退出码 {cls.proc.returncode}")
+            try:
+                return call("GET", cls.base + "/health")[0] == 200
+            except urllib.error.URLError as exc:
+                if isinstance(exc.reason, ConnectionRefusedError):
+                    return False  # 服务尚未监听
+                raise
+
+        wait_for(ready, timeout=25)
         code, st = call("POST", cls.base + "/v1/stage/session", {"sessionid": "9001"})
         cls.stage_lease = st.get("lease", "") if code == 200 else ""
 
     @classmethod
-    def tearDownClass(cls):
+    def _stop_controller(cls):
         cls.proc.terminate()
         try:
             cls.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             cls.proc.kill()
-        cls.engine.httpd.shutdown()
-        cls.tmp.cleanup()
+            cls.proc.wait(timeout=5)
 
     # ---------- helpers ----------
     def post(self, path, body):
@@ -187,11 +236,11 @@ class IntegrationTest(unittest.TestCase):
         self.assertIn("7.6", r["answer"])
         self.assertIn("A09", r["answer"])
         self.wait_state(r["utterance_id"], {"played"})
-        self.assertTrue(any("7.6" in t for t in self.engine.texts()))
-        call_ = self.engine.calls[-1]
-        self.assertEqual(call_["sessionid"], "9001")
-        self.assertEqual(call_["type"], "echo")
-        self.assertEqual(call_["tts"]["ref_file"], "zh-CN-XiaoxiaoNeural")
+        # Answer speech goes through /humanaudio (local edge_tts), not /human:
+        # there is no echo call to inspect any more, only uploaded audio.
+        self.assertTrue(any("7.6" in t for t in self.engine.spoken()))
+        self.assertTrue(self.engine.audios, "answering should upload audio")
+        self.assertGreater(self.engine.audios[-1], 1000)
 
     def test_03_cross_model_answers_without_switching(self):
         before = call("GET", self.base + "/v1/state")[1]["card"]["card_epoch"]
@@ -231,7 +280,7 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(self.utt(r["utterance_id"])["state"], "queued")
         self.resume()
         self.wait_state(r["utterance_id"], {"played"})
-        self.assertTrue(any("可以拆下" in t for t in self.engine.texts()))
+        self.assertTrue(any("可以拆下" in t for t in self.engine.spoken()))
 
     def test_08_switch_cancels_stale_answer(self):
         self.pause()

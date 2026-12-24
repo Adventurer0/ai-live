@@ -30,6 +30,8 @@ const holdMsg = document.getElementById('hold-msg');
 const holdBtn = document.getElementById('hold-btn');
 let pc = null, lease = '', tries = 0, hbTimer = null, stateTimer = null, lastErr = null;
 let mutedBySafety = false, manualMute = true, connected = false;
+let needsResume = false, checked = false;
+let requestSeq = 0, appliedSeq = 0;
 
 function showHold(msg, canResume) {
   holdMsg.textContent = msg;
@@ -41,7 +43,8 @@ async function post(path, body, keepalive) {
   const headers = { 'Content-Type': 'application/json' };
   if (path === '/v1/stage/offer') headers['X-Stage-Ticket'] = ticket;
   if (lease) headers['X-Stage-Lease'] = lease;
-  const r = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body), keepalive: !!keepalive });
+  const signal = path === '/v1/stage/heartbeat' ? AbortSignal.timeout(4500) : undefined;
+  const r = await fetch(path, { method: 'POST', headers, signal, body: JSON.stringify(body), keepalive: !!keepalive });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
     const e = new Error(data.error || `HTTP ${r.status}`);
@@ -51,7 +54,7 @@ async function post(path, body, keepalive) {
   return data;
 }
 
-function applyMuted() { video.muted = manualMute || mutedBySafety; }
+function applyMuted() { video.muted = !connected || !checked || manualMute || mutedBySafety || needsResume; }
 
 async function release() {
   try { await post('/v1/stage/actions', { action: 'release', lease }, true); } catch (e) {}
@@ -59,42 +62,60 @@ async function release() {
 
 async function heartbeat() {
   if (!lease || !connected) return;
+  const seq = ++requestSeq;
   try {
     const st = await post('/v1/stage/heartbeat', { lease });
-    handleState(st);
+    handleState(st, seq);
   } catch (e) {
     stopLoops();
-    showHold('舞台心跳中断：' + e.message, false);
+    showHold('舞台心跳中断，已静音。请从控制台重新打开舞台。' + e.message, false);
   }
 }
 
-function handleState(st) {
-  const p = st.playout || {};
-  const safety = !!(p.estop || p.safe_hold);
-  const wasSafety = mutedBySafety;
-  mutedBySafety = safety;
-  applyMuted();
-  if (safety) {
-    showHold(p.estop ? '急停已触发：已本地静音。请在控制台恢复后重新连接。'
-                     : '安全保持：' + (p.hold_reason || '播报异常') + '。已本地静音，请人工核对。', false);
-  } else if (wasSafety) {
+function handleState(st, seq = ++requestSeq) {
+  if (!connected || seq < appliedSeq) return;
+  if (!st?.playout) throw new Error('排播状态缺失');
+  appliedSeq = seq;
+  const p = st.playout;
+  checked = true;
+  mutedBySafety = !!(p.estop || p.safe_hold || st.run?.estop || st.run?.safe_hold);
+  if (mutedBySafety) {
+    manualMute = needsResume = true;
+    gate.style.display = 'none';
+    showHold(p.estop || st.run?.estop ? '已急停并静音，请在控制台恢复后手动解除静音。'
+      : '已进入安全保持并静音，请核对输出。' + (p.hold_reason || ''), false);
+  } else if (needsResume) {
     showHold('安全保持已解除。确认画面与商品一致后，可手动解除静音。', true);
-  } else if (hold.style.display !== 'none' && connected) {
+  } else {
     hold.style.display = 'none';
+    if (manualMute) gate.style.display = 'grid';
   }
+  applyMuted();
 }
 
 async function pollState() {
   if (!lease || !connected) return;
+  const seq = ++requestSeq;
   try {
-    const r = await fetch('/v1/stage/state?lease=' + encodeURIComponent(lease), { cache: 'no-store' });
-    if (!r.ok) return;
-    handleState(await r.json());
-  } catch (e) {}
+    const r = await fetch('/v1/stage/state?lease=' + encodeURIComponent(lease),
+                          { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+    if (!r.ok) throw new Error('状态失联');
+    handleState(await r.json(), seq);
+  } catch (e) {
+    if (!connected || seq < appliedSeq) return;
+    needsResume = manualMute = true;
+    checked = false;
+    gate.style.display = 'none';
+    applyMuted();
+    showHold('无法核对排播状态，已静音，正在重试。', false);
+  }
 }
 
 function stopLoops() {
-  connected = false;
+  connected = checked = false;
+  manualMute = true;
+  gate.style.display = 'none';
+  applyMuted();
   if (hbTimer) clearInterval(hbTimer);
   if (stateTimer) clearInterval(stateTimer);
   hbTimer = stateTimer = null;
@@ -125,10 +146,10 @@ async function connect() {
   if (!ans.sdp) throw new Error('引擎没有返回 answer');
   await pc.setRemoteDescription({ type: 'answer', sdp: ans.sdp });
   lease = ans.lease || '';
+  if (!lease) throw new Error('舞台未取得租约');
   connected = true;
   tries = 0;
-  hold.style.display = 'none';
-  gate.style.display = 'grid';
+  applyMuted();
   if (hbTimer) clearInterval(hbTimer);
   if (stateTimer) clearInterval(stateTimer);
   hbTimer = setInterval(heartbeat, 5000);
@@ -153,10 +174,12 @@ function retry(err) {
 }
 
 document.getElementById('gate-btn').onclick = async () => {
+  if (!connected || !checked || mutedBySafety || needsResume) return;
   manualMute = false;
   applyMuted();
   let ok = false;
   try { await video.play(); ok = !video.paused; } catch (e) { ok = false; }
+  if (!connected || !checked || mutedBySafety || needsResume) return;
   if (ok) {
     gate.style.display = 'none';
   } else {
@@ -166,10 +189,18 @@ document.getElementById('gate-btn').onclick = async () => {
 };
 
 holdBtn.onclick = async () => {
+  if (!connected || !checked || mutedBySafety || !needsResume) return;
+  needsResume = false;
   manualMute = false;
   applyMuted();
   try { await video.play(); } catch (e) {}
+  if (!connected || !checked || mutedBySafety || needsResume) return;
   if (!video.paused) hold.style.display = 'none';
+  else {
+    needsResume = manualMute = true;
+    applyMuted();
+    showHold('播放失败，请再试一次。', true);
+  }
 };
 
 window.addEventListener('pagehide', () => {

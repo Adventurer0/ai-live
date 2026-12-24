@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
@@ -73,7 +74,10 @@ class _Handler(BaseHTTPRequestHandler):
             payload = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             return self._send(400, {"code": -1, "message": "invalid json"})
-        result = self.server.receiver.ingest(payload)
+        try:
+            result = self.server.receiver.ingest(payload)
+        except ReceiverError as exc:
+            return self._send(400, {"code": -1, "message": str(exc)})
         return self._send(200, result)
 
 
@@ -88,6 +92,7 @@ class WxliveReceiver:
         self.port = 8040
         self.room = "rehearsal"
         self.started_at = 0.0
+        self.forwarded = 0
         self.received = 0
         self.answered = 0
         self.ignored = 0
@@ -115,7 +120,8 @@ class WxliveReceiver:
             self.host, self.port, self.room = host, port, room
             self._on_comment = on_comment
             self._seqs.clear()
-            self.received = self.answered = self.ignored = 0
+            self.forwarded = self.received = self.answered = self.ignored = 0
+            self._recent.clear()
             self.duplicates = self.errors = 0
             self.last_error = ""
             try:
@@ -164,6 +170,7 @@ class WxliveReceiver:
             "started_at": self.started_at,
             "uptime": round(time.time() - self.started_at, 1) if running else 0,
             "received": self.received,
+            "forwarded": self.forwarded,
             "answered": self.answered,
             "ignored": self.ignored,
             "duplicates": self.duplicates,
@@ -183,10 +190,11 @@ class WxliveReceiver:
             "detail": detail[:200],
         })
 
-    def _deliver_comment(self, text, nickname, seq="", event_id=""):
-        event_id = event_id or (f"wxlive:{seq}" if seq else f"wxlive:{int(time.time() * 1000)}")
+    def _deliver_comment(self, text, nickname, seq="", event_id="", occurred_at=""):
+        event_id = event_id or (f"wxlive:{seq}" if seq else f"wxlive:{uuid.uuid4().hex}")
         try:
-            result = self._on_comment(self.room, text, nickname, event_id)
+            timing = {"occurred_at": occurred_at} if occurred_at else {}
+            result = self._on_comment(self.room, text, nickname, event_id, **timing)
         except Exception as e:  # 单条失败不能拖垮接收器
             self.errors += 1
             self.last_error = f"{type(e).__name__}: {e}"[:300]
@@ -203,7 +211,7 @@ class WxliveReceiver:
                      str(result.get("answer") or result.get("reason") or ""))
         return result
 
-    def ingest(self, payload):
+    def ingest(self, payload, *, simulated=False):
         """接收一次回调；返回聚合结果。payload 可为 {'events':[...]} 或单事件。"""
         if not isinstance(payload, (dict, list)):
             raise ReceiverError("请求体必须是 JSON 对象")
@@ -222,7 +230,13 @@ class WxliveReceiver:
         for raw in events:
             if not isinstance(raw, dict):
                 continue
-            seq = _text(raw.get("seq") or raw.get("event_id"), limit=80)
+            outer_room = payload.get("room_id") if isinstance(payload, dict) else ""
+            origin = str(raw.get("room_id") or outer_room or "").strip()
+            if origin and origin != self.room:
+                self.ignored += 1
+                results.append({"state": "ignored", "reason": "room_mismatch"})
+                continue
+            seq = _text(raw.get("seq") if raw.get("seq") is not None else raw.get("event_id"), limit=80)
             if seq and seq in self._seqs:
                 self.duplicates += 1
                 results.append({"seq": seq, "state": "duplicate"})
@@ -241,8 +255,12 @@ class WxliveReceiver:
                     results.append({"seq": seq, "state": "ignored", "reason": "empty"})
                     continue
                 comments += 1
+                if not simulated:
+                    self.forwarded += 1
+                occurred = raw.get("occurred_at") or raw.get("timestamp") or raw.get("create_time")
                 results.append(self._deliver_comment(content.strip(), nickname, seq,
-                                                     _text(raw.get("event_id"), limit=80)))
+                                                     _text(raw.get("event_id"), limit=80),
+                                                     _text(occurred, limit=48)))
             elif typ == "enter":
                 self.ignored += 1
                 self._record("enter", nickname, "进入直播间", "ignored")
@@ -266,11 +284,11 @@ class WxliveReceiver:
             raise ReceiverError("text 不能为空")
         if not getattr(self, "_on_comment", None):
             raise ReceiverError("接收器尚未启动；请先启动或使用“测试回答”")
-        seq = str(seq or f"sim-{int(time.time() * 1000)}")
+        seq = str(seq or f"sim-{uuid.uuid4().hex}")
         return self.ingest({"events": [{
             "seq": seq, "decoded_type": typ, "nickname": nickname,
             "content": text, "gift_name": text if typ == "gift" else "",
-        }]})
+        }]}, simulated=True)
 
 
 RECEIVER = WxliveReceiver()

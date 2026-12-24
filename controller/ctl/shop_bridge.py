@@ -1,0 +1,129 @@
+"""桌面端助手的本场商品控件。读取和讲解各用一次短期请求，不提供公共回执接口。"""
+from __future__ import annotations
+
+from decimal import Decimal
+import re
+import threading
+import time
+import uuid
+
+from . import links
+
+ERRORS = {
+    "page": "请在内置助手打开本场直播管理，确认商品列表可见",
+    "unavailable": "未读到可核对的商品行和讲解控件，请在助手展开本场商品列表，或转人工切卡",
+    "ambiguous": "商品行重复或讲解状态不唯一，请人工核对",
+    "changed": "本场商品、顺序或讲解卡已变化，请重新读取并核对",
+    "blocked": "目标讲解按钮不可用或有弹窗，请人工核对",
+}
+
+
+class CheckFailed(ValueError):
+    pass
+
+
+def normalize(rows):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 200:
+        raise CheckFailed(ERRORS["unavailable"])
+    result = {}
+    keys = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise CheckFailed(ERRORS["ambiguous"])
+        no = row.get("number")
+        title, key, price = row.get("title"), row.get("id"), row.get("price")
+        if (type(no) is not int or not 1 <= no <= 999 or no in result
+                or not isinstance(title, str) or not title.strip() or len(title) > 180
+                or not isinstance(key, str) or not re.fullmatch(r"[\w.-]{0,96}", key)
+                or not isinstance(price, str) or not re.fullmatch(r"(?:\d{1,9}(?:\.\d{1,2})?)?", price)
+                or type(row.get("active")) is not bool or type(row.get("canStart")) is not bool
+                or row["active"] and row["canStart"]):
+            raise CheckFailed(ERRORS["ambiguous"])
+        identity = ("id", key) if key else ("title", title, price)
+        if identity in keys:
+            raise CheckFailed(ERRORS["ambiguous"])
+        keys.add(identity)
+        result[no] = {k: row[k] for k in ("number", "title", "id", "price", "active", "canStart")}
+    if sum(row["active"] for row in result.values()) > 1:
+        raise CheckFailed(ERRORS["ambiguous"])
+    return dict(sorted(result.items()))
+
+
+def fingerprint(rows):
+    return [{k: row[k] for k in ("number", "id", "title", "price")} for row in rows.values()]
+
+
+def active(rows):
+    return next((n for n, r in rows.items() if r["active"]), None)
+
+
+def check_map(rows, bindings):
+    if active(rows) not in bindings:
+        raise CheckFailed("请先在助手将已绑定的一款设为讲解中，作为点播后返回的商品")
+    for no, link in bindings.items():
+        row = rows.get(no)
+        if not row or not (row["active"] or row["canStart"]):
+            raise CheckFailed(f"没有找到 {no} 号的可用讲解控件，请核对本场商品列表")
+        if row["price"]:
+            match = links._MONEY.search(link["quote"])
+            if not match or Decimal(match[0].rstrip("元 ")) != Decimal(row["price"]):
+                raise CheckFailed(f"{no} 号助手显示价格与绑定报价不一致，请核对后再启用")
+
+
+def card_id(row):
+    return "wx:" + str(row["number"]) + ":" + (row["id"] or row["title"])
+
+
+class Bridge:
+    def __init__(self, feed, notify):
+        self.feed, self.notify = feed, notify
+        self.lock = threading.Lock()
+        self.sync = threading.Lock()
+        self.pending = None
+        self.done = threading.Event()
+        self.response = None
+
+    def report(self, token, packet):
+        source = self.feed.session()
+        with self.lock:
+            if (not self.pending or not source or token != source[0] or packet.get("live") != source[2]
+                    or self.pending != (source, packet.get("nonce")) or self.done.is_set()):
+                return False
+            self.response = packet.get("data")
+            self.done.set()
+            return True
+
+    def exchange(self, session, op, **args):
+        if not callable(self.notify):
+            raise CheckFailed("请从 DigiLive 桌面工作台打开视频号助手")
+        with self.sync:
+            if not session or session != self.feed.session():
+                raise CheckFailed("助手未接通或场次已变化，请在本场开启弹幕接入后重新核对")
+            nonce = uuid.uuid4().hex
+            with self.lock:
+                self.pending = session, nonce
+                self.response = None
+                self.done.clear()
+            try:
+                self.notify(session[0], dict(op=op, live=session[2], nonce=nonce,
+                                              until=int(time.time() * 1000) + 2000, **args))
+                self.done.wait(2.8)
+            except (OSError, ValueError) as exc:
+                raise CheckFailed("未连接本场助手，请转人工核对") from exc
+            finally:
+                with self.lock:
+                    self.pending = None
+                    result = self.response
+            if session != self.feed.session() or not isinstance(result, dict):
+                raise CheckFailed("未能确认本场助手状态，请检查助手直播管理页并人工核对")
+            if result.get("error"):
+                raise CheckFailed(ERRORS.get(str(result["error"]), ERRORS["unavailable"]))
+            return result
+
+    def read(self, session):
+        return normalize(self.exchange(session, "read").get("rows"))
+
+    def take(self, session, rows, previous, target):
+        data = self.exchange(session, "take", expected=fingerprint(rows), previous=previous, target=target)
+        if data.get("clicked") is not True:
+            raise CheckFailed("没有取得讲解操作结果，请人工核对")

@@ -12,16 +12,20 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
+from contextlib import nullcontext
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import avatars, danmaku, llm, screen_ocr, store, tts
+from . import avatars, collector, danmaku, dashboard, edge_tts, interaction, live_http, llm, realtime, script_import, store, tts
 from .engine import Engine, EngineError
 from .qa import analyze
+from . import links, scenery, shop_bridge, showcase
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "static"
@@ -73,6 +77,9 @@ OPERATOR_PASSWORD = _load_or_create_password()
 def ctx_for(room):
     card = store.room_card(room)
     products = store.products()
+    # 正式商品即便在本机彩排，也不混入演示款的通用别名、示例售价或规格。
+    if any(p["sku"] == card["sku"] and p["status"] == "active" for p in products):
+        products = [p for p in products if p["status"] == "active"]
     facts = {p["sku"]: store.fact_map(p["sku"]) for p in products}
     return {"active_sku": card["sku"], "confirmed": card["platform_state"] == "confirmed",
             "products": products, "facts": facts, "mode": MODE}
@@ -110,19 +117,125 @@ def _login_throttled():
 def _enqueue(kind, text, payload, priority, base):
     """队列容量与入队在同一事务内判断；满则抛 BufferError。"""
     return store.utterance_add(kind, text, priority=priority, max_pending=MAX_QUEUE,
-                               actor=str(payload.get("source") or "manual"),
-                               session_epoch=store.stage_get().get("session_epoch"),
-                               run_epoch=store.run_state().get("run_epoch"), **base)
+                               actor=str(payload.get("source") or "manual"), **base)
 
 
-def answer_comment(payload):
+def _build_reply(text, ctx, cfg, result, source, *, rid=None, session=None, canceled=None):
+    """真实回答和无声试答使用同一模型、超时与校验流程。试答不写入收件箱或回答缓存。"""
+    lcfg = cfg.get("llm") or {}
+    if source == "wxlive":
+        lcfg = {**lcfg, "_live": True}
+    provider = result["reason"] if result.get("reason") in ("preset", "simple") else "rules"
+    model_ms = None
+    model_ctx = ctx
+    if interaction.use_model(result, lcfg):
+        cache_key = None
+        cached = None
+        if session is not None:
+            cache_key = interaction.REPLIES.signature(text, ctx, result, cfg, session)
+            cached = interaction.REPLIES.get(cache_key)
+        if not cached and rid is not None:
+            store.inbox_provider(rid, "llm_pending")
+        started = time.monotonic()
+        try:
+            if result.get("reason") == "general":
+                model_ctx = {}
+                generate, args = llm.answer_general, (text, lcfg)
+            else:
+                model_ctx = llm.question_context(text, ctx, result)
+                generate, args = llm.answer, (text, model_ctx, lcfg)
+            spoken = cached or (realtime.MODEL.call(generate, *args) if source == "wxlive"
+                                else generate(*args))
+            if (interaction.private(spoken) or (MODE == "live" and not llm.live_answer_supported(spoken, ctx, result))):
+                provider = "llm_blocked"
+                if rid is not None:
+                    store.audit("llm.unverified", "system", str(rid))
+            else:
+                result["spoken"] = spoken
+                result["action"] = "answer"
+                result["evidence"] = f"llm:{lcfg.get('model')}"
+                provider = "llm_cached" if cached else "llm"
+                if cache_key and not cached and canceled is not None and not canceled():
+                    interaction.REPLIES.put(cache_key, spoken)
+        except realtime.ReplyTimeout:
+            provider = "llm_timeout"
+        except llm.LLMError:
+            # 不在收件箱或审计中回显上游原始响应，保留规则的原始依据。
+            provider = "llm_fallback"
+        if provider in ("llm_fallback", "llm_blocked", "llm_timeout"):
+            result = interaction.fallback(text, ctx, result)
+        model_ms = None if cached else round((time.monotonic() - started) * 1000)
+    return result, provider, model_ms, model_ctx
+
+
+def _director():
+    return getattr(STATE, "shop", None)
+
+
+def _resolve(text, ctx, cfg):
+    director = _director()
+    if director and director.armed:
+        if director.phase in ("switching", "returning", "video"):
+            return {"action": "silent", "reason": "switch_pending"}
+        parsed = links.parse(text)
+        if not parsed and director.current and re.fullmatch(
+                r"(?:主播|请问|现在|这款|这件|这个|这台|这个箱子|箱子|商品|的|卖|这条链接|[，, ])*"
+                r"(?:多少钱|什么价|啥价|卖多少|价格|怎么卖|报价|几块钱|多少元)(?:啊|呢|呀|吗|[?？。！! ])*", text):
+            parsed = {"numbers": [director.current], "question": "多少钱", "text": text}
+        if parsed:
+            result = links.resolve(parsed, director.bindings, ctx, cfg)
+            if result is not None:
+                return result
+    return interaction.resolve(text, ctx, cfg)
+
+
+def _shop_reply(question, link):
+    """开口前先取目标商品资料。价格已由对应链接单独播报，不允许模型改价。"""
+    with store.read_snapshot():
+        sku = link["sku"]
+        ctx = ctx_for(ROOM)
+        products = [x for x in ctx["products"] if x["sku"] == sku and x["status"] == "active"]
+        if not products:
+            return ""
+        ctx.update(products=products, active_sku=sku, confirmed=True, mode="live",
+                   facts={sku: ctx["facts"][sku]})
+        cfg = store.config()
+        text = re.sub(r"^(?:这个|这款|这台|它|他|的|那个|那个商品)[，, ]*", "", question)
+        text = "这款" + text
+        rule = interaction.resolve(question, ctx, cfg)
+        if rule.get("reason") != "preset":
+            rule = interaction.resolve(text, ctx, cfg)
+    if rule["action"] == "silent" or rule.get("reason") in ("general", "simple"):
+        return ""
+    if rule["action"] == "answer":
+        return rule["spoken"]
+    answer, source, _, _ = _build_reply(text, ctx, cfg, rule, "wxlive")
+    if source.startswith("llm") and not llm.live_answer_supported(answer["spoken"], ctx, rule):
+        return rule.get("spoken", "")
+    return answer.get("spoken", "")
+
+
+def _shop_get():
+    return (200, _director().status(detail=True)) if _director() else _reject("工作台尚未就绪", 409)
+
+
+def _shop_post(payload):
+    if not _director():
+        return _reject("工作台尚未就绪", 409)
+    try:
+        return 200, _director().command(payload)
+    except shop_bridge.CheckFailed as exc:
+        return _reject(str(exc), 409)
+
+
+def answer_comment(payload, *, current=None):
     source = str(payload.get("source") or "manual")
-    if source not in ("official", "oba", "manual", "wxlive", "screen"):
-        raise ValueError("source 只能是 official/oba/manual/wxlive/screen")
-    # wxlive 是用户在本机显式启动的接收器；screen 是用户框选本机画面 OCR。演练模式允许它们。
-    if MODE == "rehearsal" and source not in ("manual", "wxlive", "screen"):
-        raise PermissionError("演练模式只接受 manual/wxlive 来源；真实平台接入必须显式切换模式")
-    room = str(payload.get("room_id") or "")
+    if source not in ("official", "oba", "manual", "wxlive"):
+        raise ValueError("source 只能是 official/oba/manual/wxlive")
+    # wxlive 只处理来自宿主管道或已开启的结构化转发。
+    if MODE == "rehearsal" and source not in ("manual", "wxlive"):
+        raise PermissionError("演练模式只接受 manual 和 wxlive 来源，官方或 OBA 接入需切换模式")
+    room = str(payload.get("room_id") or "").strip()
     text = str(payload.get("text") or "").strip()
     event_id = str(payload.get("event_id") or "").strip()
     if not room or not text:
@@ -139,6 +252,10 @@ def answer_comment(payload):
     if ins["state"] == "expired":
         return {"state": "expired", "reason": ins.get("reason") or "source_time_too_old",
                 "event_id": event_id}
+    expected_room = getattr(getattr(STATE, "playout", None), "room_id", ROOM)
+    if room != expected_room:
+        store.inbox_mark(rid, "rejected", "room_mismatch")
+        return {"state": "rejected", "reason": "room_mismatch", "event_id": event_id}
     rs = store.run_state()
     if rs.get("estop"):
         store.inbox_mark(rid, "silent", "estop")
@@ -146,83 +263,108 @@ def answer_comment(payload):
     if rs.get("safe_hold"):
         store.inbox_mark(rid, "silent", "safe_hold")
         return {"state": "silent", "reason": "safe_hold", "event_id": event_id}
-    ctx = ctx_for(room)
-    result = analyze(text, ctx)
+    def canceled():
+        return current is not None and not current()
+
+    def discard(reason):
+        if reason == "source_changed" and getattr(current, "expired", lambda: False)():
+            reason = "reply_expired"
+        store.inbox_mark(rid, "silent", reason)
+        return {"state": "silent", "reason": reason, "event_id": event_id}
+
+    if canceled():
+        return discard("source_changed")
+    # 固定提问时的商品、资料和舞台版本，延迟返回的模型答案仍须通过原版本门禁。
     card = store.room_card(room)
+    if MODE == "live" and not store.card_ready(card, MODE, CARD_MODE):
+        store.inbox_mark(rid, "silent", "card_not_confirmed")
+        return {"state": "silent", "reason": "card_not_confirmed", "event_id": event_id}
+    catalog_version = store.catalog_version()
+    session_epoch = store.stage_get().get("session_epoch")
+    ctx = ctx_for(room)
+    cfg = store.config()
+    result = _resolve(text, ctx, cfg)
     action = result.get("action")
-    lcfg = store.config().get("llm") or {}
-    # mode: assist=只对规则转人工的问题用大模型；auto=规则答得出直接答、答不出(转人工/追问)用大模型；
-        # primary=全部可答问题都先问大模型（失败回退规则）。silent（闲聊/注入/非商品）永远不调大模型。
-    if action != "silent" and lcfg.get("enabled"):
-        use_llm = (lcfg.get("mode") == "primary"
-                   or (lcfg.get("mode") == "assist" and action == "handoff")
-                   or (lcfg.get("mode") == "auto" and action in ("handoff", "ask")))
-        if use_llm:
-            try:
-                spoken = llm.answer(text, ctx, lcfg)
-                result["spoken"] = spoken
-                result["action"] = "answer"
-                result["evidence"] = f"llm:{lcfg.get('model')}"
-                action = "answer"
-            except llm.LLMError as e:
-                result["llm_error"] = str(e)[:200]
-                if action in ("handoff", "ask"):
-                    result["evidence"] = f"llm_fallback:{type(e).__name__}"
     if action == "silent":
         store.inbox_mark(rid, "silent", result.get("reason", ""))
         return {"state": "silent", "reason": result.get("reason"), "event_id": event_id}
-    # 软插播要等当前讲解句说完，回答可能在队列里等到一整组连播播完（最长约 180 秒）；
-    # 仍用 30 秒寿命会让它没开口就被判 expired 丢掉，违背“不丢”。硬插播保持原值。
-    bcfg = store.config().get("break_in") or {}
-    soft_break = bool(bcfg.get("enabled")) and bool(bcfg.get("soft", True)) \
-        and source in ("screen", "wxlive")
-    base = dict(sku=result.get("subject_sku") or card["sku"], card_epoch=card["card_epoch"],
-                catalog_version=store.catalog_version(),
-                expires_seconds=ANSWER_TTL_SOFT if soft_break else 30,
-                evidence=result.get("evidence"))
-    try:
-        if action == "ask":
-            utt = _enqueue("answer", result["spoken"], payload, 8, base)
-        elif action == "handoff":
-            utt = _enqueue("handoff", result["spoken"], payload, 6, base)
-        else:
-            utt = _enqueue("answer", result["spoken"], payload, 8, base)
-    except BufferError:
-        store.inbox_mark(rid, "rejected", "queue_full")
-        raise
-    # 弹幕优先：来自画面字幕/视频号接收器的问题插到讲解前面；答完由 playout 恢复循环。
-    # soft=True 时不掐断当前句，等它自然播完再开口（配置 break_in.soft 控制）。
-    break_mode = ""
-    if source in ("screen", "wxlive") and bcfg.get("enabled") and STATE is not None:
-        STATE.playout.break_in_for_answer(soft=bool(bcfg.get("soft", True)))
-        break_mode = "soft" if bcfg.get("soft", True) else "hard"
+    bcfg = cfg.get("break_in") or {}
+    # 在请求模型前预留插播位置。慢请求、队列满、异常退出都要释放。
+    slot = nullcontext("")
+    ready = False
+    if source in ("wxlive", "official", "oba") and bcfg.get("enabled") and STATE is not None:
+        soft = bool(bcfg.get("soft", True))
+        ready = not soft and bool(bcfg.get("wait_ready", False))
+        slot = nullcontext("ready") if ready else STATE.playout.preparing_answer(soft=soft)
+    with slot as break_mode:
+        if canceled():
+            return discard("source_changed")
+        session = None
+        if source == "wxlive" and event_id.startswith("channels:") and current is not None:
+            session = (room, card["card_epoch"], catalog_version, session_epoch, rs["run_epoch"],
+                       collector.FEED.active, collector.FEED.epoch)
+        result, provider, model_ms, model_ctx = _build_reply(
+            text, ctx, cfg, result, source, rid=rid, session=session, canceled=canceled)
+        action = result["action"]
+        store.inbox_provider(rid, provider, model_ms)
+        if canceled():
+            return discard("source_changed")
+        # 规则只受引用事实的日期限制。模型看过整份上下文，不能在其任何依据过期后播出。
+        evidence = result.get("evidence") or []
+        deadlines = [f["valid_to"] for facts in (model_ctx.get("facts") or {}).values() for f in facts.values()
+                     if f.get("valid_to") and f.get("speakable", True)
+                     and (provider in ("llm", "llm_cached") or (isinstance(evidence, list) and f.get("id") in evidence))]
+        # 软插播要等整组讲解结束，寿命需覆盖这段等待。
+        base = dict(room_id=room, sku=result.get("subject_sku") or card["sku"], card_epoch=card["card_epoch"],
+                    catalog_version=catalog_version, session_epoch=session_epoch, run_epoch=rs["run_epoch"],
+                    expires_seconds=ANSWER_TTL_SOFT if break_mode == "soft" else 30,
+                    evidence=result.get("evidence"), valid_until=min(deadlines, default=""))
+        def enqueue():
+            if canceled():
+                return None
+            if action == "handoff":
+                return _enqueue("handoff", result["spoken"], payload, 6, base)
+            return _enqueue("answer", result["spoken"], payload, 8, base)
+
+        try:
+            if ready:
+                utt = STATE.playout.enqueue_ready(enqueue, result["spoken"], rs["run_epoch"])
+            else:
+                utt = enqueue()
+        except BufferError:
+            store.inbox_mark(rid, "rejected", "queue_full")
+            raise
+        if utt is None:
+            return discard("source_changed" if canceled() else "run_changed")
+    meta = {"answer_provider": provider, "model_ms": model_ms}
     if action == "ask":
         store.inbox_mark(rid, "asked", result.get("reason", ""), utterance_id=utt["id"])
         return {"state": "asked", "answer": result["spoken"], "utterance_id": utt["id"],
-                "event_id": event_id, "break_in": break_mode}
+                "event_id": event_id, "break_in": break_mode, **meta}
     if action == "handoff":
         store.inbox_mark(rid, "handoff", result.get("reason", ""), sku=result.get("subject_sku"),
                          field=result.get("field"), utterance_id=utt["id"])
         return {"state": "handoff", "answer": result["spoken"], "reason": result.get("reason"),
-                "utterance_id": utt["id"], "event_id": event_id, "break_in": break_mode}
+                "utterance_id": utt["id"], "event_id": event_id, "break_in": break_mode, **meta}
     store.inbox_mark(rid, "answered", result.get("reason", ""), sku=result.get("subject_sku"),
                      field=result.get("field"), utterance_id=utt["id"])
     return {"state": "answered", "answer": result["spoken"], "sku": result.get("subject_sku"),
             "field": result.get("field"), "evidence": result.get("evidence"),
-            "utterance_id": utt["id"], "event_id": event_id, "break_in": break_mode}
+            "utterance_id": utt["id"], "event_id": event_id, "break_in": break_mode, **meta}
 
 
-def _wxlive_comment(room, text, nickname, event_id):
-    """接收器回调：把视频号弹幕送入与手动评论相同的规则/LLM/排队链路。"""
+def _wxlive_comment(room, text, nickname, event_id, occurred_at="", *, current=None):
+    """去掉事件的展示昵称和明确的昵称前缀，仅将问题正文交给问答。"""
+    text = interaction.without_nickname(text, nickname)
+    if not text or interaction.private(text):
+        return {"state": "silent", "reason": "private" if text else "empty"}
     return answer_comment({
         "source": "wxlive",
         "room_id": room,
         "text": text,
         "event_id": event_id,
-        # 回调是即时的，不要用采集端可能滞后的时间戳；否则会被 30 秒寿命判过期。
-        "occurred_at": "",
-        "nickname": nickname,
-    })
+        "occurred_at": occurred_at,
+    }, current=current)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -464,12 +606,23 @@ class Handler(BaseHTTPRequestHandler):
         return 200, s
 
     def _switch_confirm(self, sid, payload):
+        return STATE.playout.change_card(None, lambda: Handler._commit_confirm(sid, payload))
+
+    @staticmethod
+    def _commit_confirm(sid, payload):
+        if error := _card_mode_error():
+            return error
         kind = str(payload.get("kind") or "")
-        allowed = {"mock"} if CARD_MODE == "mock" else ({"manual"} if CARD_MODE in ("manual", "local") else {"manual"})
-        if kind not in allowed:
+        if kind != CARD_MODE:
             return 422, {"error": f"当前卡模式 {CARD_MODE} 不允许这种回执：{kind or '空'}"}
-        if CARD_MODE == "local":
-            return 403, {"error": "local 模式不提供自动/模拟回执，只能在平台中控人工核对"}
+        if payload.get("room_id") and payload["room_id"] != ROOM:
+            return 409, {"error": "回执房间不一致"}
+        sw = store.switch_get(sid)
+        if sw and (error := _check_product(sw["to_sku"])):
+            return error
+        if kind == "manual" and (not str(payload.get("evidence") or "").strip()
+                                 or not sw or sw["to_sku"] != payload.get("observed_sku")):
+            return 400, {"error": "请核对实际 SKU 并填写核对依据"}
         rs = store.run_state()
         if rs.get("estop") or rs.get("safe_hold"):
             return 409, {"error": "急停/安全保持中不能提交切卡回执；请先恢复播出"}
@@ -480,7 +633,7 @@ class Handler(BaseHTTPRequestHandler):
         if not payload.get("room_id"):
             return 400, {"error": "必须填写 room_id"}
         res = store.switch_confirm(sid, kind,
-                                   observed_card_id=str(payload.get("observed_card_id") or ""),
+                                   observed_card_id=str(payload.get("observed_card_id") or "").strip(),
                                    room_id=str(payload.get("room_id") or ""),
                                    evidence=str(payload.get("evidence") or ""),
                                    expected_epoch=payload.get("expected_card_epoch"))
@@ -493,6 +646,8 @@ class Handler(BaseHTTPRequestHandler):
         return 200, store.switch_get(sid)
 
     def _switch_fail(self, sid, payload):
+        if _director() and _director().armed:
+            return _reject("请先转人工", 409)
         res = store.switch_fail(sid, str(payload.get("reason") or "manual"))
         if res == "missing":
             return 404, {"error": "not found"}
@@ -501,15 +656,28 @@ class Handler(BaseHTTPRequestHandler):
         return 200, store.switch_get(sid)
 
     def _switch_reconcile(self, sid, payload):
-        if CARD_MODE == "local":
-            return 403, {"error": "local 模式不提供本地对账，请在平台中控核对"}
-        if not payload.get("observed_card_id"):
-            return 400, {"error": "必须填写 observed_card_id"}
-        kind = str(payload.get("kind") or ("mock" if CARD_MODE == "mock" else "manual"))
-        res = store.switch_reconcile(sid, str(payload.get("observed_card_id") or ""),
-                                     room_id=str(payload.get("room_id") or ""),
-                                     expected_epoch=payload.get("expected_card_epoch"),
-                                     kind=kind, evidence=str(payload.get("evidence") or "local-simulation"))
+        return STATE.playout.change_card(None, lambda: Handler._commit_reconcile(sid, payload))
+
+    @staticmethod
+    def _commit_reconcile(sid, payload):
+        if error := _card_mode_error():
+            return error
+        kind = str(payload.get("kind") or CARD_MODE)
+        observed = str(payload.get("observed_card_id") or "").strip()
+        sku = str(payload.get("observed_sku") or "").strip()
+        evidence = str(payload.get("evidence") or "").strip()
+        if kind != CARD_MODE:
+            return 422, {"error": "对账方式与当前卡模式不一致"}
+        if not observed or payload.get("room_id") != ROOM or payload.get("expected_card_epoch") is None:
+            return 400, {"error": "必须提供当前房间、商品卡代际和实际卡 ID"}
+        if kind == "manual":
+            if not evidence or not sku:
+                return 400, {"error": "请核对实际 SKU 并填写核对依据"}
+            if error := _check_product(sku):
+                return error
+        res = store.switch_reconcile(sid, observed, room_id=ROOM, observed_sku=sku,
+                                     expected_epoch=payload["expected_card_epoch"],
+                                     kind=kind, evidence=evidence or "local-simulation")
         if res == "missing":
             return 404, {"error": "not found"}
         if res == "stale":
@@ -528,8 +696,9 @@ def _reconcile_stage():
         return st
     try:
         if sid not in STATE.engine.sessions():
-            store.stage_set(clear_session=True, state="stopped")
-            store.audit("stage.reconcile", "system", f"{sid[:8]} 引擎已无此会话，登记已清理")
+            if store.stage_release_observed(st):
+                store.audit("stage.reconcile", "system", f"{sid[:8]} 引擎已无此会话，登记已清理")
+            return store.stage_get()
     except EngineError:
         pass
     return st
@@ -547,10 +716,20 @@ def _health():
         try:
             out["engine_speaking"] = STATE.engine.speaking(st["sessionid"])
         except EngineError as e:
-            if "session not found" in str(e).lower():
-                store.stage_set(clear_session=True, state="stopped")
+            if "session not found" in str(e).lower() and store.stage_release_observed(st):
                 out["session_cleared"] = True
     return 200, out
+
+
+def _dashboard():
+    data = dashboard.snapshot(STATE, ROOM, MODE, CARD_MODE)
+    if _director():
+        data["shop"] = _director().status()
+    data["draft_scope"] = uuid.uuid5(uuid.NAMESPACE_URL, str(store.DB_PATH.resolve())).hex
+    host = getattr(STATE, "desktop", None)
+    if host is not None:
+        data["desktop"] = host.status()
+    return 200, data
 
 
 def _state():
@@ -558,17 +737,27 @@ def _state():
     return 200, {"room": ROOM, "card": store.room_card(ROOM), "stage": store.stage_get(),
                  "playout": STATE.playout.snapshot(), "run": store.run_state(),
                  "stats": store.stats(), "queue": store.queue_snapshot(),
-                 "switches": store.switches_recent(5), "voices": VOICES,
+                 "switches": store.switches_recent(5, room=ROOM), "voices": VOICES,
                  "config": _public_config(), "card_mode": CARD_MODE, "mode": MODE,
                  "lease_age": store.stage_age_seconds()}
 
 
 def _catalog():
-    products = []
-    for p in store.products():
-        products.append({**p, "facts": store.facts(p["sku"])})
-    return 200, {"version": store.catalog_version(), "products": products,
-                 "scripts": store.scripts()}
+    with store.read_snapshot():
+        imported = {row["key"].split(":", 1)[1] for row in store.q(
+            "SELECT key FROM meta WHERE key GLOB 'script_import:*'")}
+        products = [{**p, "facts": store.facts(p["sku"]), "script_review": store.script_review(p["sku"]),
+                     "has_import": p["sku"] in imported} for p in store.products()]
+        return 200, {"version": store.catalog_version(), "products": products,
+                     "scripts": store.scripts(), "today": store.today(),
+                     "import_model": script_import.model_info(store.config()["llm"])}
+
+
+def _save_import(payload):
+    result = script_import.save(payload)
+    if STATE:
+        STATE.playout.reload_scripts()
+    return 200, result
 
 
 def _set_fact(payload):
@@ -588,12 +777,13 @@ def _set_scripts(payload):
         raise ValueError("至少保留一段脚本，不能清空")
     if not any(p["sku"] == sku for p in store.products()):
         raise ValueError("未知 sku")
-    merged = [s for s in store.scripts() if s.get("sku") != sku]
-    merged += [{"sku": sku, "text": t} for t in texts]
-    n = store.set_scripts(merged, actor="operator")
+    until = str(payload.get("approved_until") or "").strip()
+    n = store.set_scripts([{"sku": sku, "text": t} for t in texts], sku_only=sku,
+                          approved_until=until, expected_version=payload.get("expected_version"))
     if STATE:
         STATE.playout.reload_scripts()
-    return 200, {"ok": True, "count": n, "scripts": store.scripts()}
+    return 200, {"ok": True, "count": n, "scripts": store.scripts(), "review": store.script_review(sku),
+                 "version": store.catalog_version()}
 
 
 def _add_product(payload):
@@ -613,7 +803,31 @@ def _inbox():
 
 
 def _preview(payload):
-    return 200, analyze(str(payload.get("text") or ""), ctx_for(str(payload.get("room_id") or ROOM)))
+    return 200, _resolve(str(payload.get("text") or ""),
+                                    ctx_for(str(payload.get("room_id") or ROOM)), store.config())
+
+
+def _trial(payload):
+    """操作员主动试答。没有收件、入队、相机、声音或打断动作。"""
+    text = interaction.without_nickname(payload.get("text"), payload.get("nickname"))
+    if not text or len(text) > 300:
+        raise ValueError("请输入 1 到 300 字的虚构问题")
+    if interaction.private(text):
+        return 200, {"state": "silent", "reason": "private"}
+    version = _reply_context()
+    with store.read_snapshot():
+        if MODE == "live" and not store.card_ready(store.room_card(ROOM), MODE, CARD_MODE):
+            return 200, {"state": "silent", "reason": "card_not_confirmed"}
+        ctx, cfg = ctx_for(ROOM), store.config()
+        decision = _resolve(text, ctx, cfg)
+    if decision.get("action") == "silent":
+        return 200, {"state": "silent", "reason": decision.get("reason")}
+    result, provider, model_ms, _ = _build_reply(text, ctx, cfg, decision, "wxlive")
+    if version != _reply_context():
+        return 409, {"error": "回答设置、商品资料或场次已变化，请重新试答"}
+    return 200, {"state": {"answer": "answered", "ask": "asked"}.get(result["action"], result["action"]),
+                 "reason": result.get("reason"), "answer": result["spoken"],
+                 "answer_provider": provider, "model_ms": model_ms}
 
 
 def _comments(payload):
@@ -622,20 +836,49 @@ def _comments(payload):
 
 def _danmaku_get():
     cfg = store.config().get("danmaku") or {}
-    return 200, {"receiver": danmaku.RECEIVER.status(), "config": cfg,
-                 "hint": "视频号没有公开弹幕 API。启动后用 wxlivespy 等采集器把事件 POST 到回调地址；"
-                         "没有采集器时可用“模拟弹幕”验证回答链路。"}
+    return 200, dashboard.danmaku_status(cfg, desktop=callable(getattr(STATE, "notify_feed", None)))
+
+
+_capture_lock = threading.RLock()
 
 
 def _danmaku_action(payload):
+    # 模拟问答也可能需要等待模型和联网语音，不能在这段时间阻塞停止接收。
+    if str(payload.get("action") or "").strip().lower() in ("test", "simulate"):
+        return _change_receiver(payload)
+    with _capture_lock:
+        return _change_receiver(payload)
+
+
+def _change_receiver(payload):
     action = str(payload.get("action") or "").strip().lower()
     cfg = store.config().get("danmaku") or {}
+    notify = getattr(STATE, "notify_feed", None)
+    if action in ("auto", "show"):
+        if not callable(notify):
+            return 409, {"error": "内置视频号助手需要从 DigiLive 桌面工作台启动。"}
+        if action == "show" and not collector.FEED.active:
+            return 409, {"error": "请先开启自动接收"}
+        if danmaku.RECEIVER.status()["running"]:
+            return 409, {"error": "请先停止第三方转发接收，避免同一问题回答两次。"}
+        token = collector.FEED.start(ROOM, _wxlive_comment, _quick_reply, _reply_context,
+                                     getattr(STATE, "warm_replies", None))
+        try:
+            notify(token)
+        except (OSError, ValueError):
+            collector.FEED.stop()
+            return 503, {"error": "桌面助手未就绪，请重启工作台。"}
+        return 200, {"ok": True, "receiver": collector.FEED.status()}
     if action in ("start", "restart"):
+        if collector.FEED.active:
+            return 409, {"error": "请先停止内置接收，避免接入两份相同的评论。"}
         host = str(payload.get("host") or cfg.get("host") or "127.0.0.1")
         port = payload.get("port", cfg.get("port") or 8040)
         room = str(payload.get("room") or cfg.get("room") or ROOM).strip()
         if not room:
             raise ValueError("room 不能为空")
+        if room != ROOM:
+            raise ValueError("接收器房间与当前排播房间不一致")
         st = danmaku.RECEIVER.start(host, port, room, _wxlive_comment)
         store.config_update({"danmaku": {"enabled": True, "host": st["host"],
                                          "port": st["port"], "room": room}},
@@ -643,11 +886,21 @@ def _danmaku_action(payload):
         store.audit("danmaku.start", "operator", f"{host}:{st['port']} room={room}")
         return 200, {"ok": True, "receiver": st}
     if action == "stop":
+        if _director():
+            _director().disable("已停止接收助手弹幕")
+        live_http.CHAT.close()
+        if collector.FEED.active:
+            collector.FEED.stop()
+            if callable(notify):
+                notify(None)
+            return 200, {"ok": True, "receiver": collector.FEED.status()}
         st = danmaku.RECEIVER.stop()
         store.config_update({"danmaku": {"enabled": False}}, actor="operator")
         store.audit("danmaku.stop", "operator", f"port={st['port']}")
         return 200, {"ok": True, "receiver": st}
     if action in ("test", "simulate"):
+        if MODE == "live":
+            return 409, {"error": "直播模式已关闭模拟弹幕，请用预览检查规则"}
         text = str(payload.get("text") or "").strip()
         if not text:
             raise ValueError("text 不能为空")
@@ -657,109 +910,163 @@ def _danmaku_action(payload):
             result = out.get("results", [{}])[-1] if out.get("results") else out
         else:
             # 未启动也允许单条验收，但不会计入接收器统计。
-            result = _wxlive_comment(danmaku.RECEIVER.room, text, nickname,
+            result = _wxlive_comment(ROOM, text, nickname,
                                      f"sim-{int(time.time() * 1000)}")
         return 200, {"ok": True, "result": result, "receiver": danmaku.RECEIVER.status()}
-    raise ValueError("action 只能是 start/stop/test")
+    raise ValueError("action 只能是 auto/show/start/stop/test")
 
 
-def _screen_comment(room, text):
-    """屏幕 OCR 回调：与手动弹幕、视频号回调走同一条回答/排队链路。"""
-    try:
-        return answer_comment({
-            "source": "screen", "room_id": room, "text": text,
-            "event_id": f"screen-{int(time.time() * 1000)}", "occurred_at": "",
-            "nickname": "画面字幕",
-        })
-    except BufferError as e:
-        return {"state": "rejected", "reason": str(e)}
+def _reply_context():
+    # 不含心跳时间等高频变化字段，只有导致回答失效的变化才丢弃等待中的问题。
+    with store.read_snapshot():
+        state = store.run_state()
+        stage = store.stage_get()
+        return (state["run_epoch"], store.room_card(ROOM)["card_epoch"], store.catalog_version(),
+                stage["session_epoch"], stage.get("lease_id"), live_http.CHAT.revision,
+                (store.config().get("interaction") or {}).get("revision", 0))
 
 
-def _screen_get():
-    cfg = store.config().get("screen") or {}
-    return 200, {"watcher": screen_ocr.WATCHER.status(), "config": cfg,
-                 "hint": "在本机视频号窗口框选评论/字幕区域，启动后每 3 秒 OCR 一次；"
-                         "这是识别屏幕上已经显示的文字，不读取平台后台数据。"}
+def _warm_replies(token):
+    """为已接通的视频号助手逐句预热当前商品回答。不中断排播，也不合成观众原话。"""
+    feed = collector.FEED
+    previous, retry = None, 0
+    while token == feed.active:
+        time.sleep(2)
+        try:
+            if token != feed.active or feed.pending or feed.status()["phase"] != "online":
+                continue
+            state = STATE.playout
+            if state.paused or state.estop or state.safe_hold:
+                continue
+            with store.read_snapshot():
+                key = (_reply_context(), state.voice)
+                if previous == key and time.monotonic() < retry:
+                    continue
+                texts = interaction.warmable(ctx_for(ROOM), store.config())
+            previous, retry = key, time.monotonic() + 180
+            for text in texts:
+                if token != feed.active or feed.pending or feed.status()["phase"] != "online":
+                    retry = 0
+                    break
+                if not edge_tts.cached(text, key[1]):
+                    if key != (_reply_context(), state.voice):
+                        break
+                    edge_tts.synthesize(text, key[1], timeout=12)
+        except Exception:
+            # 网络故障不应拖住接收线程或不断重试。
+            retry = time.monotonic() + 45
 
 
-def _screen_action(payload):
-    action = str(payload.get("action") or "").strip().lower()
-    cfg = store.config().get("screen") or {}
-    if action in ("start", "restart"):
-        region = payload.get("region") or cfg.get("region")
-        interval = float(payload.get("interval") or cfg.get("interval") or 3.0)
-        only_q = payload.get("only_questions", cfg.get("only_questions", True))
-        room = str(payload.get("room") or cfg.get("room") or ROOM).strip()
-        st = screen_ocr.WATCHER.start(region, interval, bool(only_q), room, _screen_comment)
-        store.config_update({"screen": {"enabled": True, "region": [st["region"]["x"], st["region"]["y"],
-                                                                   st["region"]["w"], st["region"]["h"]],
-                                         "interval": interval, "only_questions": bool(only_q),
-                                         "room": room}}, actor="operator")
-        store.audit("screen.start", "operator", json.dumps(st["region"], ensure_ascii=False))
-        return 200, {"ok": True, "watcher": st}
-    if action == "stop":
-        st = screen_ocr.WATCHER.stop()
-        store.config_update({"screen": {"enabled": False}}, actor="operator")
-        store.audit("screen.stop", "operator", str(st.get("frames", 0)))
-        return 200, {"ok": True, "watcher": st}
-    if action == "capture":
-        snap = screen_ocr.WATCHER.capture_once()
-        return 200, {"ok": True, "lines": snap["lines"], "ms": snap["ms"],
-                     "shot_url": "/v1/screen/shot"}
-    if action in ("select", "region"):
-        if action == "select":
-            script = ROOT / "tools" / "select_region.py"
-            if not script.is_file():
-                raise ValueError(f"缺少框选脚本：{script}")
-            try:
-                r = subprocess.run([sys.executable, str(script)], capture_output=True,
-                                   timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            except subprocess.TimeoutExpired as e:
-                raise ValueError("框选超时，请重试") from e
-            if r.returncode != 0:
-                msg = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
-                raise ValueError(msg[-200:] or "已取消框选")
-            lines = [ln for ln in (r.stdout or b"").decode("utf-8", "replace").splitlines() if ln.strip()]
-            try:
-                geo = json.loads(lines[-1])["region"]
-            except Exception as e:
-                raise ValueError("框选结果无法解析，请重试") from e
-        else:
-            geo = payload.get("region")
-        out = screen_ocr.WATCHER.set_region(geo)
-        store.config_update({"screen": {"region": [out["region"]["x"], out["region"]["y"],
-                                                   out["region"]["w"], out["region"]["h"]]}},
-                            actor="operator")
-        store.audit("screen.region", "operator", json.dumps(out["region"], ensure_ascii=False))
-        return 200, {"ok": True, "region": out["region"]}
-    if action in ("test", "answer"):
-        text = str(payload.get("text") or "").strip()
-        if not text:
-            raise ValueError("text 不能为空")
-        return 200, {"ok": True, "result": _screen_comment(ROOM, text)}
-    raise ValueError("action 只能是 start/stop/capture/select/region/test")
+def _quick_reply(text):
+    with store.read_snapshot():
+        cfg, ctx = store.config(), ctx_for(ROOM)
+        result = _resolve(text, ctx, cfg)
+        if result.get("action") == "silent":
+            return None
+        if interaction.use_model(result, cfg.get("llm") or {}):
+            if result.get("reason") == "general":
+                return "general"
+            session = (ROOM, store.room_card(ROOM)["card_epoch"], store.catalog_version(),
+                       store.stage_get()["session_epoch"], store.run_state()["run_epoch"],
+                       collector.FEED.active, collector.FEED.epoch)
+            cached = interaction.REPLIES.get(interaction.REPLIES.signature(text, ctx, result, cfg, session))
+            return "cached" if cached else False
+    voice = getattr(getattr(STATE, "playout", None), "voice", None)
+    if voice and edge_tts.cached(result["spoken"], voice):
+        return "cached"
+    return True
+
+
+def _interaction_status(room, settings=None, sku=None):
+    options = (store.config() if settings is None else settings).get("interaction") or {}
+    sku = sku if sku is not None else store.room_card(room).get("sku")
+    return {"scope": options.get("scope", "product"), "auto_start": bool(options.get("auto_start")),
+            "sku": sku, "presets": interaction.preset_text(options, sku),
+            "revision": options.get("revision", 0)}
+
+
+def _interaction_save(payload):
+    scope = str(payload.get("scope") or "")
+    if scope not in interaction.SCOPES:
+        raise ValueError("请选择只答商品、简单互动或其他问题")
+    with _capture_lock, store.LOCK:
+        current = _interaction_status(ROOM)
+        if payload.get("revision") is not None and payload["revision"] != current["revision"]:
+            return 409, {"error": "回答设置已更新，请刷新后重新核对"}
+        patch = {"scope": scope, "revision": current["revision"] + 1}
+        if "auto_start" in payload:
+            if not isinstance(payload["auto_start"], bool):
+                raise ValueError("启动选项格式错误")
+            patch["auto_start"] = payload["auto_start"]
+        if "presets" in payload:
+            sku = current["sku"]
+            if not sku or payload.get("sku") != sku:
+                return 409, {"error": "当前商品已变化，请重新核对预设问答"}
+            patch["presets"] = {sku: interaction.parse_presets(payload["presets"])}
+        store.config_update({"interaction": patch}, actor="operator")
+    return 200, {"ok": True, "interaction": _interaction_status(ROOM)}
 
 
 def _caps():
     card = store.room_card(ROOM)
     rs = store.run_state()
-    return 200, {"room_id": ROOM, "mode": CARD_MODE,
-                 "can_request": CARD_MODE in ("mock", "manual") and not (rs.get("estop") or rs.get("safe_hold")),
-                 "can_verify": CARD_MODE == "mock",
-                 "platform_state": card["platform_state"], "card_epoch": card["card_epoch"],
-                 "sku": card["sku"]}
+    return 200, dashboard.card_capabilities(ROOM, CARD_MODE, card, rs, MODE)
+
+
+def _card_mode_error():
+    if _director() and (_director().armed or _director().activating):
+        return 409, {"error": "自动切卡正在接管讲解卡，请先转人工"}
+    if CARD_MODE not in ("mock", "manual"):
+        return 403, {"error": "请在平台中控核实商品卡，本地不能修改"}
+    if MODE == "live" and CARD_MODE == "mock":
+        return 409, {"error": "直播模式不能使用演练卡，请切换到人工核卡模式"}
+    return None
+
+
+def _check_product(sku):
+    product = next((p for p in store.products() if p["sku"] == sku), None)
+    if not product:
+        return 400, {"error": "未知 SKU"}
+    if MODE == "live" and product["status"] != "active":
+        return 409, {"error": "请先核实商品资料并启用该商品"}
+    return None
 
 
 def _set_card(payload):
-    if CARD_MODE == "local":
-        raise PermissionError("local 模式不能设置演练卡")
-    sku = str(payload.get("sku") or "")
-    if not any(p["sku"] == sku for p in store.products()):
-        raise ValueError("未知 sku")
-    kind = "mock" if CARD_MODE == "mock" else "manual"
-    out = store.set_room_card(ROOM, sku, str(payload.get("card_id") or f"mock-{sku}"),
-                              store.room_card(ROOM)["card_epoch"] + 1, "confirmed", kind, "演练卡设置")
-    return 200, out
+    sku = str(payload.get("sku") or "").strip()
+    manual = CARD_MODE == "manual"
+    card_id = str(payload.get("card_id") or ("" if manual else f"mock-{sku}")).strip()
+    evidence = str(payload.get("evidence") or "").strip() if manual else "演练卡设置"
+    expected = payload.get("expected_card_epoch")
+
+    def validate():
+        error = _card_mode_error() or _check_product(sku)
+        if error:
+            return error
+        card = store.room_card(ROOM)
+        if store.switch_active(ROOM):
+            return 409, {"error": "有未完成的切品事务，请先核对实际商品卡"}
+        if expected is not None and int(expected) != card["card_epoch"]:
+            return 409, {"error": "商品卡已变化，请刷新"}
+        if manual:
+            if (payload.get("room_id") != ROOM or expected is None or not evidence or not card_id
+                    or card_id.lower().startswith("mock-")):
+                return 400, {"error": "请核对房间和商品，并填入实际卡 ID 及核对依据"}
+            if card["confirmation_kind"] == "manual" and card["platform_state"] == "confirmed" and card["sku"] != sku:
+                return 409, {"error": "已有人工确认的商品，请使用切品流程"}
+        elif card_id != f"mock-{sku}":
+            return 400, {"error": "演练卡必须与所选 SKU 相符"}
+        return None
+
+    def commit():
+        error = validate()
+        if error:
+            return error
+        card = store.set_room_card(ROOM, sku, card_id, store.room_card(ROOM)["card_epoch"] + 1,
+                                   "confirmed", CARD_MODE, evidence)
+        return 200, card
+
+    return STATE.playout.change_card(validate, commit, stop_old=True)
 
 
 def _stage():
@@ -782,7 +1089,30 @@ def _stage_offer(payload):
         store.stage_release(current.get("lease_id") or "")
         store.audit("stage.takeover", "operator", f"旧舞台 {str(current.get('sessionid'))[:8]} 心跳超时，被新连接替换")
     avatar_id = str(payload.get("avatar") or store.config().get("avatar_id") or "wav2lip256_avatar1")
-    data = STATE.engine.offer(str(payload.get("sdp") or ""), avatar_id)
+    sdp = str(payload.get("sdp") or "")
+    try:
+        data = STATE.engine.offer(sdp, avatar_id)
+    except EngineError as e:
+        # 引擎 max_session=1。舞台窗口被强杀/浏览器崩溃/系统休眠时，引擎侧会话
+        # 不会自行释放，控制器登记却已是 stopped —— 两侧脱节后新舞台永远报
+        # "Maximum session limit reached"，且引擎没有单独关闭会话的接口，
+        # 只能重启引擎清空。这里只在“控制器无登记”时判定为孤儿会话才自动重启，
+        # 有登记说明是真实的另一个窗口，仍按 409 让用户先关旧窗口。
+        if "Maximum session limit" not in str(e):
+            raise
+        if store.stage_get().get("sessionid"):
+            raise
+        orphans = []
+        try:
+            orphans = [str(x) for x in STATE.engine.sessions()]
+        except EngineError:
+            pass
+        store.audit("stage.orphan", "system",
+                    f"引擎残留会话 {[s[:8] for s in orphans]} 占满名额，自动重启引擎清理")
+        code, obj = _engine_restart()
+        if code != 200:
+            raise EngineError(f"舞台名额被引擎残留会话占满，且自动重启引擎失败：{obj.get('error') or obj}")
+        data = STATE.engine.offer(sdp, avatar_id)
     sid = data.get("sessionid")
     if sid is None:
         raise ValueError("引擎没有返回 sessionid")
@@ -853,40 +1183,67 @@ def _playout(payload):
     if action == "resume":
         return 200, STATE.playout.resume()
     if action == "loop_on":
+        if MODE == "live":
+            card = store.room_card(ROOM)
+            if not store.card_ready(card, MODE, CARD_MODE) or not store.script_ready(card["sku"], MODE):
+                return 409, {"error": "请先确认正式商品卡，并在商品与脚本中核对讲稿有效期"}
         return 200, STATE.playout.set_loop(True)
     if action == "loop_off":
         return 200, STATE.playout.set_loop(False)
     if action in ("estop", "emergency_stop", "emergency-stop"):
-        return 200, STATE.playout.emergency_stop()
+        stopped = STATE.playout.emergency_stop()
+        if _director() and (_director().armed or _director().activating):
+            _director().disable("已急停，重新启用前请核对本场商品")
+        return 200, stopped
     if action == "skip":
         return 200, STATE.playout.skip()
     if action in ("clear_queue", "clear-queue"):
+        director = _director()
+        if director and director.armed:
+            director.clear_requests()
         return 200, STATE.playout.clear_queue()
     raise ValueError("未知 action")
 
 
 def _switch_create(payload):
-    rs = store.run_state()
-    if rs.get("estop") or rs.get("safe_hold"):
-        return 409, {"error": "急停/安全保持中不能发起切品"}
     room = str(payload.get("room_id") or ROOM)
-    to_sku = str(payload.get("to_sku") or "")
-    if not any(p["sku"] == to_sku for p in store.products()):
-        raise ValueError("未知 to_sku")
-    card = store.room_card(room)
-    if card["platform_state"] != "confirmed":
-        return 409, {"error": "当前商品卡未确认，不能切品"}
-    res = store.switch_create(room, card["sku"], to_sku,
-                              str(payload.get("request_id") or uuid.uuid4()),
-                              payload.get("expected_card_epoch"),
-                              int(payload.get("deadline_seconds") or 30))
-    if res["result"] == "busy":
-        return 409, {"error": "已有未完成的切品事务", "switch_id": res.get("id")}
-    if res["result"] == "epoch":
-        return 409, {"error": "card_epoch 已变化，请刷新后再发起"}
-    if res["result"] == "conflict":
-        return 409, {"error": "同一 request_id 已经用于不同的切品请求"}
-    return 202, store.switch_get(res["id"])
+    target = str(payload.get("to_sku") or "").strip()
+    request_id = str(payload.get("request_id") or uuid.uuid4())
+    if request_id.lower().startswith("shop:"):
+        return _reject("该切换标识由桌面助手保留")
+    expected = payload.get("expected_card_epoch")
+    seconds = int(payload.get("deadline_seconds") or 30)
+
+    def validate():
+        error = _card_mode_error() or _check_product(target)
+        if error:
+            return error
+        if room != ROOM:
+            return 409, {"error": "切品请求与当前房间不一致"}
+        card = store.room_card(room)
+        prior = store.switch_by_request(room, request_id)
+        if prior:
+            if prior["to_sku"] == target:
+                return 202, prior
+            return 409, {"error": "同一 request_id 已经用于不同的切品请求"}
+        if not store.card_ready(card, MODE, CARD_MODE):
+            return 409, {"error": "当前商品卡未确认，不能切品"}
+        if expected is None or int(expected) != card["card_epoch"]:
+            return 409, {"error": "商品卡已变化，请刷新后再发起"}
+        if target == card["sku"]:
+            return 409, {"error": "已在讲解这件商品"}
+        pending = store.switch_active(room)
+        if pending:
+            return 409, {"error": "已有未完成的切品事务", "switch_id": pending["id"]}
+        return None
+
+    def commit():
+        res = store.switch_create(room, store.room_card(room)["sku"], target, request_id, expected, seconds)
+        if res["result"] not in ("new", "existing"):
+            return 409, {"error": "切品状态已变化，请刷新后重试"}
+        return 202, store.switch_get(res["id"])
+
+    return STATE.playout.change_card(validate, commit, stop_old=True)
 
 
 def _audit():
@@ -912,6 +1269,7 @@ def _public_config():
         item["api_key_set"] = bool(item.get("api_key"))
         item["api_key"] = ""
         cfg[part] = item
+    cfg.pop("screen", None)
     cfg["voices"] = [{"voice_id": vid, "label": label} for vid, label in VOICES]
     cfg["avatars"] = avatars.list_avatars(cfg.get("avatar_id") or avatars.current_select())
     return cfg
@@ -957,14 +1315,18 @@ def _break_in_save(payload):
     patch = {"break_in": {"enabled": enabled}}
     if "soft" in payload:
         patch["break_in"]["soft"] = bool(payload.get("soft"))
+    if "wait_ready" in payload:
+        patch["break_in"]["wait_ready"] = bool(payload["wait_ready"])
     store.config_update(patch, actor="operator")
     cfg = store.config().get("break_in") or {}
     return 200, {"ok": True, "break_in": {"enabled": bool(cfg.get("enabled")),
-                                          "soft": bool(cfg.get("soft", True))}}
+                                          "soft": bool(cfg.get("soft", True)), "wait_ready": cfg.get("wait_ready")}}
 
 
 def _llm_save(payload):
     cfg = _apply_model("llm", payload)
+    live_http.CHAT.close()
+    interaction.REPLIES.clear()
     return 200, {"ok": True, "llm": {**{k: v for k, v in cfg.items() if k != "api_key"},
                                      "api_key_set": bool(cfg.get("api_key"))}}
 
@@ -1005,23 +1367,7 @@ def _voice_select(payload):
 
 def _voice_preview(payload):
     text = str(payload.get("text") or "你好，我是数字人主播，现在用这个声音和你说话。")[:120]
-    cfg = store.config()
-    st = store.stage_get()
-    if (cfg.get("tts") or {}).get("enabled"):
-        out = tts.synthesize(cfg["tts"], text)
-        if st.get("sessionid") and st.get("state") == "live":
-            STATE.playout.pause()
-            STATE.engine.speak_audio(st["sessionid"], out["wav"])
-            return 200, {"ok": True, "provider": "tts", **{k: v for k, v in out.items() if k != "wav"},
-                         "played": True, "note": "已暂停排播，试听后请点“继续”"}
-        return 200, {"ok": True, "provider": "tts", **{k: v for k, v in out.items() if k != "wav"},
-                     "played": False, "note": "合成成功；打开舞台后可试听"}
-    if not st.get("sessionid") or st.get("state") != "live":
-        return 409, {"error": "舞台未连接；先打开舞台再试听"}
-    STATE.playout.pause()
-    STATE.engine.human(st["sessionid"], text, voice=cfg.get("voice_id") or VOICE, interrupt=True)
-    return 200, {"ok": True, "provider": "engine", "played": True, "bytes": 0,
-                 "note": "已暂停排播，试听后请点“继续”"}
+    return STATE.playout.preview(text, store.config())
 
 
 def _avatars_get():
@@ -1072,6 +1418,26 @@ def _engine_pid():
 
 
 def _engine_restart(_payload=None):
+    desktop = getattr(STATE, "desktop", None)
+    if desktop is not None:
+        return desktop.restart()
+    # 测试/托管环境可用 CTL_ENGINE_RESTART_URL 指向引擎自带的重启端点，
+    # 免去 taskkill + 拉起 exe；生产环境不设该变量，走下面的进程重启。
+    hook = os.environ.get("CTL_ENGINE_RESTART_URL")
+    if hook:
+        req = urllib.request.Request(hook, data=b"{}", method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            r.read()
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                if STATE.engine.ping():
+                    return 200, {"ok": True, "pid": None, "note": "引擎已重启；请重新打开舞台"}
+            except EngineError:
+                pass
+            time.sleep(0.5)
+        return 504, {"error": "引擎重启后未就绪"}
     pid = _engine_pid()
     if pid:
         subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=15)
@@ -1095,25 +1461,27 @@ def _engine_restart(_payload=None):
 
 
 ROUTES_GET = {
-    "/health": _health, "/v1/state": _state, "/v1/catalog": _catalog,
+    "/health": _health, "/v1/state": _state, "/v1/dashboard": _dashboard, "/v1/catalog": _catalog,
     "/v1/card-capabilities": _caps, "/v1/stage": _stage,
     "/v1/audit": _audit, "/v1/utterances": _utts, "/v1/host-profiles": _profiles,
     "/v1/inbox": _inbox, "/v1/config": _config_get, "/v1/avatars": _avatars_get,
-    "/v1/danmaku": _danmaku_get, "/v1/screen": _screen_get,
+    "/v1/danmaku": _danmaku_get, "/v1/showcase": _shop_get,
     "/v1/avatars/tasks": _avatar_tasks, "/v1/voices": _profiles,
     "/v1/models/llm": lambda: (200, _public_config()["llm"]),
     "/v1/models/tts": lambda: (200, _public_config()["tts"]),
 }
 ROUTES_POST = {
-    "/v1/catalog/facts": _set_fact, "/v1/qa/preview": _preview,
+    "/v1/catalog/facts": _set_fact, "/v1/qa/preview": _preview, "/v1/qa/trial": _trial,
     "/v1/events/comments": _comments, "/v1/danmaku": _danmaku_action,
-    "/v1/screen": _screen_action,
+    "/v1/interaction": _interaction_save, "/v1/showcase": _shop_post,
     "/v1/catalog/rooms/set-card": _set_card,
     "/v1/stage/ticket": _stage_ticket, "/v1/stage/offer": _stage_offer,
     "/v1/stage/session": _stage_session, "/v1/stage/heartbeat": _stage_heartbeat,
     "/v1/stage/actions": _stage_actions, "/v1/stage/release": _stage_release_operator, "/v1/playout/actions": _playout,
     "/v1/catalog/switches": _switch_create,
     "/v1/catalog/scripts": _set_scripts, "/v1/catalog/products": _add_product,
+    "/v1/catalog/import/prepare": script_import.start, "/v1/catalog/import/status": script_import.poll,
+    "/v1/catalog/import/save": _save_import, "/v1/catalog/import/original": script_import.original,
     "/v1/avatars/select": _avatar_select, "/v1/engine/restart": _engine_restart,
     "/v1/models/llm/save": _llm_save, "/v1/models/llm/test": _llm_test,
     "/v1/models/tts/save": _tts_save, "/v1/models/tts/test": _tts_test,
@@ -1123,18 +1491,38 @@ ROUTES_POST = {
 
 
 def serve(host="127.0.0.1", port=8030):
-    global STATE
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("为防误用，控制器只允许绑定回环地址")
+    # 端口已被占用时先退出，不能让第二个控制器启动排播或重置正在使用的数据库。
+    with ThreadingHTTPServer((host, port), Handler) as httpd:
+        _run_controller(httpd)
+
+
+def _run_controller(httpd):
+    global STATE
     store.init()
+    store.recover_playout()
     from .playout import Playout
     STATE = type("S", (), {})()
+    STATE.desktop = getattr(httpd, "desktop", None)
+    STATE.notify_feed = getattr(httpd, "notify_feed", None)
+    STATE.warm_replies = _warm_replies
     STATE.engine = Engine(ENGINE_BASE)
+    STATE.dashboard_probe = dashboard.EngineProbe(STATE.engine)
     STATE.playout = Playout(STATE.engine, room_id=ROOM,
-                          voice=store.config().get("voice_id") or VOICE)
+                          voice=store.config().get("voice_id") or VOICE, mode=MODE, card_mode=CARD_MODE)
+    tag = getattr(STATE.desktop, "frame_tag", None)
+    STATE.scene = scenery.Background(getattr(httpd, "notify_video", None), tag=tag if isinstance(tag, str) else None)
+    bridge = shop_bridge.Bridge(collector.FEED, getattr(httpd, "notify_shop", None))
+    STATE.shop = showcase.Director(STATE.playout, collector.FEED, STATE.scene, bridge, _shop_reply)
+    STATE.shop.start()
     STATE.playout.start()
+    from .headless import HeadlessStage
+    STATE.headless = HeadlessStage(STATE.engine)
+    STATE.headless.start()
+    print("无浏览器舞台守护已启动：引擎 virtualcam 直出时自动登记舞台并续租")
     dcfg = store.config().get("danmaku") or {}
-    if dcfg.get("enabled"):
+    if dcfg.get("enabled") and not getattr(httpd, "managed", False):
         try:
             danmaku.RECEIVER.start(dcfg.get("host") or "127.0.0.1",
                                     dcfg.get("port") or 8040,
@@ -1143,7 +1531,20 @@ def serve(host="127.0.0.1", port=8030):
             print(f"视频号弹幕接收器已启动：{danmaku.RECEIVER.status()['url']}")
         except Exception as e:
             print(f"视频号弹幕接收器启动失败：{e}")
-    httpd = ThreadingHTTPServer((host, port), Handler)
+    if callable(STATE.notify_feed) and (store.config().get("interaction") or {}).get("auto_start"):
+        _danmaku_action({"action": "auto"})
+    host, port = httpd.server_address[:2]
     print(f"controller listening http://{host}:{port}  engine={ENGINE_BASE}  room={ROOM}")
     print("操作口令保存在 data/operator-password.txt（首次启动自动生成）；控制台登录后使用。")
-    httpd.serve_forever()
+    try:
+        httpd.serve_forever()
+    finally:
+        STATE.shop.close()
+        collector.FEED.stop()
+        live_http.CHAT.close()
+        danmaku.RECEIVER.stop()
+        STATE.headless.stop()
+        STATE.playout.stop()
+        if STATE.desktop is not None:
+            STATE.playout.finish_session()
+            STATE.headless.release_own()

@@ -1,8 +1,15 @@
 const $ = (id) => document.getElementById(id);
-const ROOM = 'rehearsal';
+function roomId() {
+  if (!latest?.room) throw new Error('尚未取得直播间信息，请稍后再试');
+  return latest.room;
+}
 const FIELDS = [
   ['weight', '重量'], ['size', '尺寸'], ['battery', '电池能量'], ['detach', '电池拆装'],
   ['charging', '充电时间'], ['range', '续航'], ['load', '承重'], ['warranty', '保修'], ['price', '价格'],
+  ['capacity', '箱内容量'], ['material', '框体材质'], ['handle', '拉杆'], ['tires', '轮胎'],
+  ['motor', '电机'], ['brake', '刹车'], ['lighting', '车灯'], ['speed', '速度'], ['lock', '箱锁'],
+  ['operation', '骑行操作'], ['places', '使用场地'], ['pack', '随箱配件'], ['cable', '充电线'],
+  ['options', '套餐选择'], ['brand', '品牌和产地'], ['cert', '认证说明'], ['returns', '退换条件'], ['repair', '人为损坏维修'],
 ];
 const QUICK = [
   '这个电池能拆下来吗？', 'A09 多重', 'A11 多重', 'A12 多重', 'A12 电池多少Wh',
@@ -18,32 +25,33 @@ function esc(v) {
   return String(v ?? '—').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 function show(obj) {
-  $('result').textContent = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2);
-}
-function pill(id, text, cls) {
-  const el = $(id);
-  el.textContent = text;
-  el.className = 'pill ' + (cls || '');
+  $('result').textContent = feedbackText(obj);
 }
 function badge(text, cls) {
   return `<span class="badge ${cls || ''}">${esc(text)}</span>`;
 }
 function showLogin(msg) {
   authed = false;
+  clearTimeout(timer);
+  document.body.classList.add('locked');
+  $('help-modal').hidden = true;
+  $('toast').hidden = true;
   $('login').style.display = 'grid';
   $('login-msg').textContent = msg || '';
 }
 function hideLogin() {
   authed = true;
+  document.body.classList.remove('locked');
   $('login').style.display = 'none';
 }
 
 async function api(path, body, method) {
   const opts = { headers: { 'Content-Type': 'application/json' }, cache: 'no-store', credentials: 'same-origin' };
   if (body !== undefined) { opts.method = method || 'POST'; opts.body = JSON.stringify(body); }
+  if (path === '/v1/dashboard') opts.signal = AbortSignal.timeout(6000);
   const r = await fetch(path, opts);
   const data = await r.json().catch(() => ({}));
-  if (r.status === 401) { showLogin('登录已失效，请重新输入口令。'); throw new Error(data.error || '未登录'); }
+  if (r.status === 401) { const msg = authed ? '登录已失效，请重新输入口令。' : ''; showLogin(msg); throw new Error(msg || '未登录'); }
   if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
   return data;
 }
@@ -51,68 +59,193 @@ async function api(path, body, method) {
 async function upload(path, formData) {
   const r = await fetch(path, { method: 'POST', body: formData, credentials: 'same-origin', cache: 'no-store' });
   const data = await r.json().catch(() => ({}));
-  if (r.status === 401) { showLogin('登录已失效，请重新输入口令。'); throw new Error(data.error || '未登录'); }
+  if (r.status === 401) { const msg = authed ? '登录已失效，请重新输入口令。' : ''; showLogin(msg); throw new Error(msg || '未登录'); }
   if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
   return data;
 }
 
+let page = 'sec-live';
+let lastSample = null;
+let polling = false;
+let queued = false;
+let timer, toastTimer;
+const loading = new Map();
+
+function feedback(message, error = false) {
+  const box = $('toast');
+  clearTimeout(toastTimer);
+  box.textContent = message;
+  box.hidden = false;
+  box.classList.toggle('failure', error);
+  toastTimer = setTimeout(() => { box.hidden = true; }, error ? 6200 : 3000);
+}
+
+function feedbackText(result) {
+  if (typeof result === 'string') return result;
+  if (result?.break_in?.enabled != null) {
+    if (!result.break_in.enabled) return '弹幕优先已关闭';
+    if (!result.break_in.soft && result.break_in.wait_ready) return '已保存，回答备好再打断讲解';
+    return result.break_in.soft ? '已保存，等当前讲解结束后回答' : '已保存，立即打断讲解并优先回答';
+  }
+  if (result?.answer) {
+    const via = {preset:'预设',llm_cached:'模型回答复用',simple:'简单互动',llm:'大模型',llm_blocked:'模型内容未核实，已用规则',llm_timeout:'模型等待超时，转本机处理',llm_fallback:'模型失败，转规则',rules:'规则'}[result.answer_provider];
+    return (via ? via + ' · ' : '') + result.answer;
+  }
+  if (result?.spoken) return '预览 · ' + result.spoken;
+  if (result?.state === 'error') return '处理失败 · ' + (result.error || '未知错误');
+  if (result?.state === 'silent' || result?.action === 'silent') return '本次不回应 · ' + (Studio.reason(result) || '未命中商品问题');
+  return result?.note || '操作已完成';
+}
+
 async function act(fn) {
-  try { show(await fn()); } catch (e) { show('操作失败：' + e.message); }
-  refresh();
+  const button = document.activeElement?.closest('button');
+  if (button?.dataset.busy) return;
+  if (button) button.dataset.busy = '1';
+  try {
+    const result = await fn();
+    if (page === 'sec-comments') show(result);
+    feedback(feedbackText(result));
+    loadDetails();
+  } catch (e) {
+    feedback('操作失败 · ' + e.message, true);
+    if (page === 'sec-comments') show(e.message);
+  } finally {
+    if (button) delete button.dataset.busy;
+    refresh();
+  }
+}
+
+function navigate() {
+  const target = location.hash === '#sec-utter' ? '#sec-queue' : location.hash;
+  const links = [...document.querySelectorAll('nav a')];
+  const link = links.find(a => a.hash === target) || links[0];
+  page = link.hash.slice(1);
+  links.forEach(a => {
+    if (a === link) a.setAttribute('aria-current','page');
+    else a.removeAttribute('aria-current');
+  });
+  $('page-title').textContent = link.textContent;
+  document.querySelectorAll('main > section').forEach(s => {
+    s.hidden = s.id !== page && !(page === 'sec-queue' && s.id === 'sec-utter');
+  });
+  if (authed && lastSample) {
+    draw(lastSample);
+    loadDetails();
+  }
+  window.scrollTo(0,0);
+  if (location.hash === '#sec-utter') $('sec-utter').scrollIntoView();
+}
+
+function draw(sample) {
+  const {state:s, health:h, caps, dm, inbox} = sample;
+  latest = s;
+  Studio.render(s,h,inbox,dm,sample.desktop);
+  DigiDesktop.draw(sample);
+  Showcase.draw(sample);
+  if (page === 'sec-system') {
+    renderLive(s,h);
+    renderSystem(s,h,caps);
+  } else if (page === 'sec-switch') {
+    renderLive(s,h);
+    renderSwitches(s,caps);
+  } else if (page === 'sec-comments') {
+    renderInbox(inbox);
+    if (!$('break-in-enabled').dataset.edited) {
+      $('break-in-enabled').checked = !!s.config.break_in.enabled;
+      $('break-in-soft').checked = s.config.break_in.soft !== false;
+      $('break-in-ready').checked = s.config.break_in.wait_ready !== false;
+      $('break-in-ready').disabled = $('break-in-soft').checked;
+    }
+  } else if (page === 'sec-danmaku') renderDanmaku(dm);
+  else if (page === 'sec-queue') renderQueue(s);
+}
+
+// 慢速资源与直播状态独立。不同视图按需读取，同一资源最多一个在途请求。
+function resource(key, fn, force=false) {
+  const previous = loading.get(key);
+  if (previous) {
+    if (force) previous.again = true;
+    return;
+  }
+  const job = {};
+  loading.set(key,job);
+  Promise.resolve().then(fn).catch(e => {
+    if (authed) feedback('加载失败 · ' + e.message,true);
+  }).finally(() => {
+    loading.delete(key);
+    if (job.again && authed) loadDetails();
+  });
+}
+
+function loadDetails(force=true) {
+  if (!authed || !latest) return;
+  if (page === 'sec-switch' && (force || $('sh').hidden)) Showcase.load();
+  if (page === 'sec-audit') resource('audit',async () => renderAudit(await api('/v1/audit')),force);
+  if (page === 'sec-queue') resource('history',async () => renderUtterances(await api('/v1/utterances')),force);
+  if (page === 'sec-avatar') {
+    if (force || Date.now() - lastTasks > 8000) {
+      lastTasks = Date.now();
+      resource('avatarTasks',loadAvatarTasks,force);
+    }
+  }
+  if ((page === 'sec-models' || page === 'sec-avatar') && force) {
+    resource('models',async () => {
+      const c = await api('/v1/config');
+      if (page === 'sec-avatar') renderAvatarGrid(c.avatars,c.avatar_id);
+      if (page === 'sec-models') renderModels({config:c});
+    },true);
+  }
+  if (['sec-switch','sec-catalog','sec-studio'].includes(page) &&
+      (force || !catalog || catalog.version !== latest.stats.catalog_version)) {
+    resource('catalog',async () => {
+      const next = await api('/v1/catalog');
+      if (!authed || (catalog && next.version < catalog.version)) return;
+      catalog = next;
+      renderCatalog(catalog,latest);
+      renderStudio(catalog);
+      if (page === 'sec-switch') renderSwitches(latest,lastSample.caps);
+    },force);
+  }
+}
+let lastTasks = 0;
+
+async function refresh() {
+  if (!authed) return;
+  if (polling) { queued = true; return; }
+  clearTimeout(timer);
+  polling = true;
+  try {
+    const sample = await api('/v1/dashboard');
+    if (!authed) return;
+    const first = !lastSample;
+    lastSample = sample;
+    draw(sample);
+    loadDetails(first);
+    $('sync').textContent = '已同步 ' + new Date().toTimeString().slice(0,8);
+    $('sync-error').hidden = true;
+  } catch (e) {
+    if (authed) {
+      $('sync').textContent = '同步中断';
+      $('sync-error').textContent = '状态未更新，当前显示上次数据。正在重试 · ' + e.message;
+      $('sync-error').hidden = false;
+    }
+  } finally {
+    polling = false;
+    const delay = queued ? 0 : 2000;
+    queued = false;
+    if (authed && !document.hidden) timer = setTimeout(refresh,delay);
+  }
 }
 
 const STATE_LABEL = {
   preparing: '准备中', awaiting_confirmation: '等待回执', uncertain: '待对账',
-  failed: '失败', reconciled: '已对账', committed: '已提交', cancelled: '已取消',
+  aborted: '已转人工', failed: '失败', reconciled: '已对账', committed: '已提交', cancelled: '已取消',
   live: '在线', stopped: '已停止', recovering: '恢复中',
 };
 function stateBadge(s) {
   const bad = ['failed', 'uncertain'].includes(s);
   const ok = ['committed', 'reconciled', 'live'].includes(s);
   return badge(STATE_LABEL[s] || s, bad ? 'bad' : ok ? 'ok' : 'warn');
-}
-
-async function refresh() {
-  if (!authed) return;
-  try {
-    const [state, health, cat, caps, utts, audit, inbox, dm] = await Promise.all([
-      api('/v1/state'), api('/health'), api('/v1/catalog'),
-      api('/v1/card-capabilities'), api('/v1/utterances'), api('/v1/audit'), api('/v1/inbox'),
-      api('/v1/danmaku').catch(() => null),
-    ]);
-    latest = state;
-    catalog = cat;
-    renderStatus(state, health);
-    renderLive(state, health);
-    renderSwitches(state, caps);
-    renderCatalog(cat, state);
-    renderStudio(cat);
-    renderQueue(state);
-    renderUtterances(utts);
-    renderAudit(audit);
-    renderInbox(inbox);
-    renderDanmaku(dm);
-    renderModels(state);
-    renderSystem(state, health, caps);
-  } catch (e) {
-    show('刷新失败：' + e.message);
-  }
-}
-
-function renderStatus(s, h) {
-  pill('p-engine', h.engine_reachable ? '引擎：可达' : '引擎：不可达', h.engine_reachable ? 'ok' : 'bad');
-  const st = s.stage || {};
-  pill('p-stage', st.sessionid ? `舞台：${String(st.sessionid).slice(0, 8)}…` : '舞台：无', st.sessionid ? 'ok' : 'warn');
-  const card = s.card || {};
-  const confirmed = card.platform_state === 'confirmed';
-  pill('p-card', confirmed ? `商品卡：${card.sku}（${card.confirmation_kind || '已确认'}）` : '商品卡：未确认', confirmed ? 'ok' : 'bad');
-  const p = s.playout || {};
-  const run = s.run || {};
-  pill('p-playout', p.estop ? '排播：急停' : (run.safe_hold || p.safe_hold) ? '排播：安全保持'
-    : p.paused ? '排播：已暂停' : p.loop ? '排播：循环中' : '排播：运行',
-    p.estop ? 'bad' : (run.safe_hold || p.safe_hold) ? 'bad' : p.paused ? 'warn' : 'ok');
-  pill('p-run', `运行：${run.estop ? '急停' : run.safe_hold ? '保持' : '正常'}`, run.estop || run.safe_hold ? 'bad' : 'ok');
-  pill('p-catalog', `资料：v${s.stats?.catalog_version ?? '—'}`, 'ok');
 }
 
 function renderLive(s, h) {
@@ -130,53 +263,62 @@ function renderLive(s, h) {
     ['待播队列', (s.queue || []).length], ['当前句', p.current ? p.current.text : '—'], ['最近错误', p.last_error || '—'],
   ].map(([k, v]) => `<tr><th style="width:38%">${esc(k)}</th><td>${esc(v)}</td></tr>`).join('');
 
-  const banner = $('hold-banner');
-  const uncertain = (s.switches || []).some((x) => ['uncertain', 'failed'].includes(x.state));
-  if (p.estop || run.safe_hold) {
-    banner.style.display = 'block';
-    banner.textContent = p.estop ? '急停已触发：不再派发和合成。确认现场后点“继续 / 解除保持”恢复。'
-      : `安全保持（${p.hold_reason || run.hold_reason || '播报异常'}）：已停止派发、清空队列并静音。人工核对后点“继续 / 解除保持”恢复。`;
-  } else if (uncertain) {
-    banner.style.display = 'block';
-    banner.textContent = '有未完成切品（待对账/失败）。请到“切品事务”核对实际商品卡；处理前不会按旧卡继续播出。';
-  } else {
-    banner.style.display = 'none';
-  }
-
   const card = s.card || {};
-  $('card-current').innerHTML = `当前卡：<b>${esc(card.sku || '—')}</b> · 状态 ${esc(card.platform_state || '—')} · 代际 ${esc(card.card_epoch)} · 确认方式 ${esc(card.confirmation_kind || '—')}`;
-  $('stage-link').value = stageUrl;
+  const mock = s.card_mode === 'mock', manual = s.card_mode === 'manual';
+  const simulated = card.confirmation_kind === 'mock' || (mock && !card.confirmation_kind);
+  const useManual = manual && (card.confirmation_kind !== 'manual' || card.platform_state !== 'confirmed');
+  $('card-current').textContent = (card.name || card.sku || '未选择') + ' · ' +
+    (useManual || card.platform_state !== 'confirmed' ? '待核对' : '已确认') +
+    (simulated ? ' · 本机演练卡' : card.card_id ? ' · 卡 ID ' + card.card_id : '');
+  $('card-note').textContent = mock ? (s.mode === 'live' ? '直播模式不能使用演练卡，请改用人工核卡模式。' :
+    '演练卡仅在本机生效，不会切换视频号商品卡。') : manual ?
+    '请在伴侣中核实实际商品和卡 ID。直播模式只允许已启用的商品。' : '请在平台中控核对商品卡。';
+  $('card-buttons').hidden = (!mock && !useManual) || (mock && s.mode === 'live');
+  if ($('stage-link').value !== stageUrl) $('stage-link').value = stageUrl;
 }
 
-function cardButtons(products) {
+function cardButtons(products, s, caps, pending) {
   const box = $('card-buttons');
-  const sig = products.map((p) => p.sku).join(',');
+  const manual = s.card_mode === 'manual';
+  const disabled = caps.can_set === false || pending;
+  const sig = JSON.stringify([manual, disabled, products.map(p => [p.sku, p.name, p.status])]);
   if (box.dataset.sig === sig) return;
   box.dataset.sig = sig;
-  box.innerHTML = products.map((p) => `<button data-card="${esc(p.sku)}">设为演练卡 ${esc(p.sku)}</button>`).join('');
+  box.innerHTML = products.map((p) => '<button data-card="' + esc(p.sku) + '"' + (disabled ? ' disabled' : '') +
+    '>' + (manual ? '核对当前商品 ' : '设为演练卡 ') + esc(p.status === 'active' && p.name ? p.name + ' · ' + p.sku : p.sku) + '</button>').join('') ||
+    '<span class="hint">请先在商品与脚本中启用已核实的商品</span>';
 }
 
 function renderSwitches(s, caps) {
   const box = $('switch-to');
   const current = s.card?.sku;
-  const sig = (catalog?.products || []).map((p) => p.sku).join(',') + '|' + current;
+  const rows = (s.switches || []).filter(x => !x.room_id || x.room_id === s.room);
+  const pending = rows.some(x => ['preparing','awaiting_confirmation','uncertain','failed'].includes(x.state));
+  const products = (catalog?.products || []).filter(p => s.mode !== 'live' || p.status === 'active');
+  cardButtons(products, s, caps, pending);
+  const sig = products.map(p => p.sku).join(',') + '|' + current;
   if (box.dataset.sig !== sig) {
     box.dataset.sig = sig;
     const keep = box.value;
-    box.innerHTML = (catalog?.products || []).filter((p) => p.sku !== current)
+    box.innerHTML = products.filter((p) => p.sku !== current)
       .map((p) => `<option value="${esc(p.sku)}">${esc(current || '?')} → ${esc(p.sku)}</option>`).join('');
     if ([...box.options].some((o) => o.value === keep)) box.value = keep;
   }
-  $('switch-caps').textContent = `模式 ${caps.mode} · 可发起 ${caps.can_request ? '是' : '否'} · 可核验回执 ${caps.can_verify ? '是' : '否'} · 当前卡 ${caps.sku}（epoch ${caps.card_epoch}）`;
-
-  const rows = s.switches || [];
+  const method = {manual:'人工核对',mock:'本机演练',local:'平台中控'}[caps.mode] || '未知模式';
+  $('switch-caps').textContent = method + ' · 当前卡 ' + (caps.sku || '未登记') +
+    (pending ? ' · 等待核对' : !caps.can_request ? ' · 暂不可切品' : ' · 可以发起切品');
+  $('btn-switch').disabled = pending || !caps.can_request || !current || !box.value;
+  if (!$('verify-card').hidden && (caps.can_set === false || Number($('verify-card').dataset.epoch) !== caps.card_epoch)) {
+    $('verify-card').hidden = true;
+  }
   $('switch-body').innerHTML = rows.length ? rows.map((x) => {
     const actions = [];
-    if (x.state === 'awaiting_confirmation') {
-      actions.push(`<button data-switch="${esc(x.id)}" data-act="confirm">模拟回执</button>`);
+    if (caps.can_set !== false && x.state === 'awaiting_confirmation') {
+      if (caps.mode === 'manual') actions.push('<button data-switch="' + esc(x.id) + '" data-act="confirm">核对实际卡</button>');
+      else if (caps.can_verify) actions.push(`<button data-switch="${esc(x.id)}" data-act="confirm">模拟回执</button>`);
       actions.push(`<button data-switch="${esc(x.id)}" data-act="fail">标记失败</button>`);
     }
-    if (['uncertain', 'failed'].includes(x.state)) {
+    if (caps.can_set !== false && caps.mode !== 'local' && ['uncertain', 'failed'].includes(x.state)) {
       actions.push(`<button data-switch="${esc(x.id)}" data-act="reconcile">人工对账</button>`);
     }
     return `<tr><td>${esc((x.created_at || '').slice(11, 19))}</td>
@@ -192,19 +334,21 @@ function renderCatalog(cat, s) {
   $('catalog-version').textContent = cat.version;
   const skuSel = $('fact-sku');
   const skus = cat.products.map((p) => p.sku);
-  const sig = skus.join(',');
+  const sig = JSON.stringify(cat.products.map(p => [p.sku,p.name]));
   if (skuSel.dataset.sig !== sig) {
     skuSel.dataset.sig = sig;
     const keep = skuSel.value;
     skuSel.innerHTML = cat.products.map((p) => `<option value="${esc(p.sku)}">${esc(p.sku)} · ${esc(p.name)}</option>`).join('');
     if (skus.includes(keep)) skuSel.value = keep;
+    else if (skus.includes(s?.card?.sku)) skuSel.value = s.card.sku;
   }
-  cardButtons(cat.products);
+  DigiDrafts.rememberSelection('fact',skuSel);
   renderFacts();
   const p = $('fact-field');
   if (!p.options.length) {
     p.innerHTML = FIELDS.map(([v, label]) => `<option value="${v}">${label}（${v}）</option>`).join('');
   }
+  DigiDrafts.restore('fact',skuSel.value);
   const products = cat.products.map((x) => `${x.sku} ${x.name}`).join('；');
   $('system-table').dataset.products = products;
 }
@@ -230,38 +374,46 @@ function renderFacts() {
 function renderQueue(s) {
   const q = s.queue || [];
   $('queue-body').innerHTML = q.length
-    ? q.map((u) => `<tr><td>${esc(u.kind)}</td><td>${esc(u.sku)}</td><td>${esc(u.text)}</td>
-        <td>${badge(u.state, u.state === 'dispatching' ? 'ok' : 'warn')}</td><td>${esc(u.reason || '—')}</td></tr>`).join('')
+    ? q.map((u) => `<tr><td>${esc(Studio.types[u.kind] || u.kind)}</td><td>${esc(u.sku)}</td><td>${esc(u.text)}</td>
+        <td>${badge(Studio.states[u.state] || u.state, u.state === 'dispatching' ? 'ok' : 'warn')}</td><td>${esc(u.reason || '—')}</td></tr>`).join('')
     : '<tr><td colspan="5">空</td></tr>';
 }
 
 function renderInbox(data) {
   const rows = (data.inbox || []).slice(0, 20);
   $('inbox-body').innerHTML = rows.length ? rows.map((x) => `<tr>
-    <td>${esc((x.created_at || '').slice(11, 19))}</td><td>${esc(x.source)}</td>
-    <td class="mono">${esc(String(x.event_id || '').slice(0, 10))}…</td><td>${esc(x.text)}</td>
-    <td>${badge(x.state, x.state === 'answered' ? 'ok' : x.state === 'expired' || x.state === 'rejected' ? 'bad' : 'warn')}</td>
-    <td>${esc(x.reason || '—')}${x.sku ? ' · ' + esc(x.sku) : ''}${x.field ? ' / ' + esc(x.field) : ''}</td></tr>`).join('')
+    <td>${esc((x.created_at || '').slice(11, 19))}</td><td>${esc(Studio.messageSource(x))}</td>
+    <td class="mono">${esc(String(x.event_id || '').replace(/^channels:/,'').slice(0, 10))}…</td><td>${esc(x.text)}${Studio.replyText(x)}</td>
+    <td>${Studio.outcome(x)}</td>
+    <td>${esc(Studio.reason(x) || '—')}${x.sku ? ' · ' + esc(x.sku) : ''}${x.field ? ' / ' + esc(x.field) : ''}</td></tr>`).join('')
     : '<tr><td colspan="6">暂无收件</td></tr>';
 }
 
 function renderStudio(cat) {
+  ScriptImporter.sync(cat);
   const products = cat.products || [];
   $('products-body').innerHTML = products.length ? products.map((p) => `<tr>
-    <td><b>${esc(p.sku)}</b></td><td>${esc(p.name)}</td><td>${badge(p.status || 'draft', p.status === 'active' ? 'ok' : 'warn')}</td>
-    <td>${esc((p.aliases || []).join(' / ') || '—')}</td><td>${esc((p.facts || []).length)} 条</td></tr>`).join('')
-    : '<tr><td colspan="5">暂无商品</td></tr>';
+    <td><b>${esc(p.sku)}</b></td><td>${esc(p.name)}</td><td>${badge(({active:'已启用',test:'演练',draft:'草稿'})[p.status] || '草稿', p.status === 'active' ? 'ok' : 'warn')}</td>
+    <td>${esc((p.aliases || []).join(' / ') || '—')}</td><td>${esc((p.facts || []).length)} 条</td>
+    <td><button data-edit-sku="${esc(p.sku)}">编辑</button></td></tr>`).join('')
+    : '<tr><td colspan="6">暂无商品</td></tr>';
 
   const sel = $('script-sku');
-  const sig = products.map((p) => p.sku).join(',');
+  const sig = JSON.stringify(products.map(p => [p.sku,p.name]));
   if (sel.dataset.sig !== sig) {
     sel.dataset.sig = sig;
     const keep = sel.value;
     sel.innerHTML = products.map((p) => `<option value="${esc(p.sku)}">${esc(p.sku)} · ${esc(p.name)}</option>`).join('');
     if (products.some((p) => p.sku === keep)) sel.value = keep;
+    else if (products.some((p) => p.sku === latest?.card?.sku)) sel.value = latest.card.sku;
   }
   if (!sel.value && products.length) sel.value = products[0].sku;
-  if (!sel.dataset.loaded) { sel.dataset.loaded = '1'; renderScriptEditor(true); }
+  DigiDrafts.rememberSelection('script',sel);
+  DigiDrafts.restore('product');
+  const box = $('script-editor');
+  if (box.dataset.sku !== sel.value) renderScriptEditor(true);
+  else if (!box.dataset.edited) renderScriptEditor(false);
+  else DigiDrafts.scriptNote(sel.value);
 }
 
 function scriptTexts(sku) {
@@ -270,22 +422,37 @@ function scriptTexts(sku) {
 
 function renderScriptEditor(force) {
   const sku = $('script-sku').value;
+  ScriptImporter.archive(sku);
   const texts = scriptTexts(sku);
   const box = $('script-editor');
-  const sig = sku + '|' + texts.length + '|' + texts.join('\n').length;
+  const review = catalog?.products?.find(p => p.sku === sku)?.script_review;
+  const sig = JSON.stringify([sku,texts,review,catalog?.version]);
   if (!force && box.dataset.sig === sig) return;
   if (!force && box.contains(document.activeElement)) return;
   box.dataset.sig = sig;
-  box.innerHTML = texts.length ? texts.map((t, i) => `<label>第 ${i + 1} 段</label>
+  box.dataset.version = String(catalog?.version ?? '');
+  $('script-review-status').textContent = review ? '讲稿版本 ' + review.version +
+    (review.valid ? ' · 已核对至 ' : ' · 已过期于 ') + review.until : '尚未核对正式讲稿 · 可用于演练';
+  $('script-approved').checked = !!review?.valid;
+  $('script-until').value = review?.until || '';
+  $('script-review-dates').hidden = !review?.valid;
+  delete box.dataset.edited;
+  box.dataset.sku = sku;
+  box.dataset.original = JSON.stringify(texts);
+  const draft = DigiDrafts.get('script',sku);
+  const shown = draft?.value ?? texts;
+  box.innerHTML = sku ? (shown.length ? shown : ['']).map((t, i) => `<label>第 ${i + 1} 段</label>
     <textarea data-script="${i}" rows="3">${esc(t)}</textarea>`).join('')
-    : '<p class="hint">该 SKU 还没有循环脚本，可在下方新增商品后保存脚本。</p>';
+    : '<p class="hint">请先新增商品。</p>';
+  if (draft) markScriptDraft();
+  DigiDrafts.scriptNote(sku);
 }
 
 function renderUtterances(data) {
   const rows = (data.utterances || []).slice(0, 15);
   $('utt-body').innerHTML = rows.length ? rows.map((u) =>
-    `<tr><td>${esc((u.created_at || '').slice(11, 19))}</td><td>${esc(u.kind)}</td><td>${esc(u.text)}</td>
-     <td>${esc(u.state + (u.reason ? ' · ' + u.reason : ''))}</td></tr>`).join('')
+    `<tr><td>${esc((u.created_at || '').slice(11, 19))}</td><td>${esc(Studio.types[u.kind] || u.kind)}</td><td>${esc(u.text)}</td>
+     <td>${esc((Studio.states[u.state] || u.state) + (u.reason ? ' · ' + u.reason : ''))}</td></tr>`).join('')
     : '<tr><td colspan="4">暂无播报</td></tr>';
 }
 
@@ -301,21 +468,24 @@ function renderSystem(s, h, caps) {
     ['运行模式 mode', s.mode || '—'], ['商品卡模式 card_mode', s.card_mode || '—'],
     ['可发起切品', caps?.can_request ? '是' : '否'], ['可核验回执', caps?.can_verify ? '是' : '否'],
     ['平台卡状态', `${caps?.platform_state || '—'} · epoch ${caps?.card_epoch ?? '—'}`],
-    ['引擎正在说话', h.engine_speaking ? '是' : '否'],
+    ['引擎正在说话', h.engine_speaking == null ? '未知' : h.engine_speaking ? '是' : '否'],
     ['控制器绑定', '仅 127.0.0.1'],
     ['舞台鉴权', '一次性 ticket + 租约（45 秒心跳）'],
   ].map(([k, v]) => `<tr><th style="width:42%">${esc(k)}</th><td>${esc(v)}</td></tr>`).join('');
   $('system-table').innerHTML = [
-    ['引擎地址', h.engine || '—'], ['引擎可达', h.engine_reachable ? '是' : '否'],
+    ['引擎地址', h.engine || '—'], ['引擎可达', h.engine_reachable == null ? '检测中' : h.engine_reachable ? '是' : '否'],
     ['运行模式', s.mode || '—'], ['商品卡模式', s.card_mode || '—'],
-    ['实时音色', s.config?.voice_id || '—'], ['数字人形象', s.config?.avatar_id || '—'], ['房间', s.room || ROOM],
+    ['实时音色', s.config?.voice_id || '—'], ['数字人形象', s.config?.avatar_id || '—'], ['房间', s.room || roomId()],
     ['资料版本', `v${s.stats?.catalog_version ?? '—'}`], ['收件箱', JSON.stringify(s.stats?.inbox || {})],
     ['控制器', location.origin], ['舞台链接', stageUrl || '（未生成）'],
   ].map(([k, v]) => `<tr><th style="width:34%">${esc(k)}</th><td>${esc(v)}</td></tr>`).join('');
 }
 
 /* ---- 数字人形象 / 声音 / 大模型 ---- */
-let modelsLoaded = false;
+const modelDrafts = new Set();
+$('sec-models').addEventListener('input', e => {
+  if (e.target.id) modelDrafts.add(e.target.id.split('-')[0]);
+});
 function setVal(id, v) {
   const el = $(id);
   if (el && document.activeElement !== el) el.value = v ?? '';
@@ -334,30 +504,158 @@ function renderAvatarGrid(list, current) {
       <button data-avatar="${esc(a.id)}" class="${a.current ? '' : 'primary'}">${a.current ? '当前形象' : '选择此形象'}</button>
     </div>`).join('');
 }
+function replyScope() {
+  return document.querySelector('input[name="dm-scope"]:checked')?.value || 'product';
+}
+function privacyText() {
+  $('reply-privacy').textContent = replyScope() === 'all'
+    ? '保存后，普通问题也会交给已配置的模型。普通问题不附商品资料。昵称和联系方式会被过滤。'
+    : '仅将去掉昵称的商品问题与相关商品资料交给已配置的模型。简单互动在本机处理。';
+}
+function replyEdited() {
+  $('reply-options').dataset.edited = '1';
+  privacyText();
+  $('dm-saved').textContent = '回答范围或自启选项尚未生效，请保存设置。';
+}
+$('reply-options').onchange = replyEdited;
+$('channel-startup').onchange = replyEdited;
+function renderReplySettings() {
+  const cfg = latest.config.interaction || {}, box = $('dm-presets');
+  const sku = cfg.sku || '', version = String(cfg.revision || 0);
+  const group = $('reply-options'), draft = DigiDrafts.get('preset',sku);
+  if (!group.dataset.edited) {
+    for (const radio of group.querySelectorAll('input')) radio.checked = radio.value === (cfg.scope || 'product');
+    $('channel-startup').checked = !!cfg.auto_start;
+    group.dataset.revision = version;
+    privacyText();
+  }
+  const name = latest.card?.sku === sku ? latest.card?.name : '';
+  $('dm-sku').textContent = sku ? ' · ' + (name || sku) : ' · 请先确认商品卡';
+  box.disabled = !sku;
+  if (box.dataset.sku !== sku || box.dataset.original !== (cfg.presets || '')) {
+    box.dataset.sku = sku;
+    box.dataset.original = cfg.presets || '';
+    box.value = box.dataset.original;
+    DigiDrafts.restore('preset',sku,true);
+  }
+  const changed = group.dataset.edited || draft;
+  $('dm-saved').textContent = group.dataset.edited && group.dataset.revision !== version
+    ? '设置已在其他窗口修改，请刷新并重新核对。'
+    : draft && draft.base !== box.dataset.original ? '原预设已更新，请核对当前草稿后再保存。'
+    : changed ? (draft ? '预设已存为本机草稿，保存设置后生效。' : '修改尚未生效，请保存设置。') :
+      '当前设置已生效 · ' + (cfg.auto_start ? '下次启动自动接收' : '手动开启接收');
+}
+$('btn-reply-save').onclick = () => act(async () => {
+  const cfg = latest.config.interaction || {}, box = $('dm-presets'), group = $('reply-options');
+  const sku = box.dataset.sku || '', snapshot = DigiDrafts.snapshot('preset',sku);
+  const draft = DigiDrafts.get('preset',sku);
+  const body = {scope:replyScope(),auto_start:$('channel-startup').checked,revision:Number(group.dataset.revision)};
+  if (body.scope === 'all' && cfg.scope !== 'all' &&
+      !confirm('普通问题也会发送到已配置的模型服务。确认开启这项回答范围吗？')) return '未更改回答范围';
+  if (sku) {
+    if (draft && draft.base !== box.dataset.original &&
+        !confirm('已保存的预设有变化，确定用当前草稿覆盖这款商品的预设吗？')) return '当前草稿已保留';
+    Object.assign(body,{sku,presets:box.value});
+  }
+  const result = await api('/v1/interaction', body);
+  snapshot();
+  if (body.scope === replyScope() && body.auto_start === $('channel-startup').checked) delete group.dataset.edited;
+  group.dataset.revision = String(result.interaction.revision);
+  return '回答设置已保存';
+});
+function openChannel() {
+  return act(async () => {
+    const show = lastSample.dm.receiver.running;
+    await api('/v1/danmaku', {action:show ? 'show' : 'auto'});
+    return show ? '已打开视频号助手' : '正在接入，请在助手中核对登录与直播状态。';
+  });
+}
+$('btn-channel-quick').onclick = $('btn-channel-auto').onclick = openChannel;
+function renderChannel(dm) {
+  const r = dm.receiver, model = dm.model || {};
+  const via = r.source === 'channels' && r.running;
+  const mode = {primary:'大模型主答',auto:'商品资料优先，未命中再问模型',assist:'模型辅助'}[model.mode];
+  const br = latest.config.break_in;
+  const timing = !br?.enabled ? '弹幕优先已关闭' : br.soft !== false ? '等当前讲解结束再答' :
+    br.wait_ready ? '语音备好再打断' : '立即打断';
+  $('dm-path').textContent = (model.enabled ? (model.name || '模型') + ' · ' + mode : '仅本机回答') + ' · ' + timing;
+  $('btn-dm-model').disabled = !model.enabled || model.mode === 'auto';
+  const ready = br?.enabled && br.soft === false && br.wait_ready === true;
+  $('btn-dm-ready').disabled = !!ready;
+  $('btn-dm-ready').textContent = ready ? '已开启备音插播' : '开启备好语音后插播';
+  $('dm-state').textContent = Studio.channelState(r);
+  $('dm-state').className = r.phase === 'online' || (!via && r.running && r.forwarded) ? 'ok-text' : '';
+  $('btn-channel-auto').textContent = via ? '打开视频号助手' : '开启自动回答';
+  $('btn-channel-auto').disabled = !dm.desktop || (r.running && !via);
+  $('btn-dm-stop').disabled = !r.running;
+  $('btn-dm-start').disabled = !!r.running;
+  $('btn-dm-copy').disabled = !r.forward_url;
+  const hints = {online:'仅处理新评论。可以关闭助手窗口或隐藏到托盘，后台会继续接收。',
+    login:'请在助手中用本场直播的账号扫码，登录后进入直播管理。',
+    loading:'正在加载视频号助手…',opening:'正在打开视频号助手…',
+    stale:'已超过 30 秒没有收到直播数据，正在尝试重新连接。',
+    network:'消息中断，工作台会自动重连。请检查网络或打开助手核实。',
+    format:'助手返回的数据没有可用的评论列表，请检查直播管理页面。',
+    error:'助手未就绪，请停止接收后重新开启。'};
+  $('channel-note').textContent = via ? hints[r.phase] || '请在助手里确认登录并进入本场直播管理。收到第一批数据后，状态会自动更新。'
+    : r.running ? '当前通过其他程序转发。切回内置助手前请先停止本次接收。'
+    : dm.desktop ? '首次或登录失效时需扫码。接入后，数字人会用已生效的设置回答观众。'
+    : '内置助手需要桌面版。请从「DigiLive 直播控制台」启动，或使用下方转发接收。';
+  $('dm-last-packet').textContent = r.last_packet || '—';
+  for(const key of ['received','pending','answered']) $('dm-'+key).textContent = r[key] || 0;
+  const state = Studio.describe(latest, lastSample.health, lastSample.desktop);
+  const message = state.alert || (state.paused ? '排播已暂停，请到直播总控继续排播。' :
+    !state.valid || !lastSample.health.engine_reachable ? '输出或引擎尚未就绪，请检查「输出与系统」。' :
+    !state.hasCard ? '请到「商品切换」核对当前商品。' :
+    r.running && r.room && r.room !== latest.room ? '接收器房间与工作台不一致，请停止并核对。' :
+    !br?.enabled ? '未开启弹幕优先，问答可能排在长段讲解之后。' : '');
+  $('dm-readiness').textContent = message;
+  $('dm-readiness').hidden = !message;
+  const recent = (lastSample.inbox?.inbox || []).find(x => x.source !== 'manual' &&
+    !String(x.event_id || '').startsWith('sim-') && (!x.room_id || x.room_id === latest.room) &&
+    r.running && (!r.started_at || Date.parse(x.created_at) >= r.started_at*1000 - 1000));
+  $('dm-latest').innerHTML = recent ? '最近收件 · ' + esc((recent.created_at || '').slice(11,19)) +
+    ' · ' + esc(Studio.sources[recent.source] || recent.source) + ' · ' + Studio.outcome(recent) +
+    '<br>' + esc(recent.text) + Studio.replyText(recent) : '本次接入还没有收到新问题。';
+  renderReplySettings();
+}
+$('btn-dm-ready').onclick = () => act(async () => {
+  const r = await api('/v1/break-in', {enabled:true,soft:false,wait_ready:true});
+  delete $('break-in-enabled').dataset.edited;
+  return r;
+});
+$('btn-dm-model').onclick = () => act(async () => {
+  await api('/v1/models/llm/save', {mode:'auto'});
+  return '已设为优先使用预设和商品资料';
+});
+
+
+
 function renderDanmaku(dm) {
   if (!dm || !dm.receiver) return;
+  renderChannel(dm);
+  $('btn-dm-test').disabled = latest.mode === 'live' || trialBusy;
+  $('dm-test-note').textContent = '无声试答按已保存的回答设置处理，不播放、不入队。请用虚构问题，未命中时可能调用已配置的模型服务。' +
+    (latest.mode === 'live' ? '直播模式已关闭模拟播报。' : '发送模拟弹幕会实际发声。');
   const r = dm.receiver;
-  $('dm-state').textContent = r.running ? `运行中（${r.uptime}s）` : '未启动';
-  $('dm-state').className = r.running ? 'ok-text' : '';
-  $('dm-url').textContent = r.url || '—';
-  $('dm-counts').textContent =
-    `收到 ${r.received || 0} · 回答 ${r.answered || 0} · 忽略 ${r.ignored || 0} · 重复 ${r.duplicates || 0} · 错误 ${r.errors || 0}`;
-  if (r.last_error) {
-    $('dm-error').style.display = '';
-    $('dm-error').textContent = '最近错误：' + r.last_error;
-  } else {
-    $('dm-error').style.display = 'none';
-  }
+  $('dm-url').textContent = r.forward_url || r.url || '—';
+  const breakdown = r.source === 'channels' ? '其中模型回答 ' + (r.model_answers||0) +
+    ' · 追问或提示 ' + (r.notices||0) + ' · 模型超时 ' + (r.model_timeouts||0) + ' · ' : '';
+  $('dm-counts').textContent = breakdown + '忽略 ' + (r.ignored||0) + ' · 重复 ' + (r.duplicates||0) + ' · 历史 ' +
+    (r.history||0) + ' · 错误 ' + (r.errors||0) + (r.last_comment ? ' · 最近评论 ' + r.last_comment : '');
+  $('dm-error').hidden = !r.last_error;
+  $('dm-error').textContent = r.last_error || '';
   if (!dmInit && dm.config) {
     $('dm-host').value = dm.config.host || '127.0.0.1';
     $('dm-port').value = dm.config.port || 8040;
-    $('dm-room').value = dm.config.room || ROOM;
+    $('dm-room').value = r.running ? r.room : (dm.config.enabled && dm.config.room || roomId());
     dmInit = true;
+    DigiDrafts.restore('dm');
   }
   const rows = r.recent || [];
   $('dm-recent').innerHTML = rows.length ? rows.slice().reverse().map((e) =>
     `<tr><td>${esc(e.at)}</td><td>${esc(e.type)}</td><td>${esc(e.nickname)}</td><td>${esc(e.content)}</td>` +
-    `<td>${esc(e.state)}</td><td>${esc(e.detail || '—')}</td></tr>`).join('')
+    `<td>${esc(Studio.states[e.state] || e.state)}</td><td>${esc(Studio.reason({reason:e.detail}) || '—')}</td></tr>`).join('')
     : '<tr><td colspan="6">暂无事件</td></tr>';
 }
 
@@ -365,21 +663,22 @@ function renderModels(s) {
   const c = (s && s.config) || {};
   if (!c.llm || !c.tts) return;
   const llm = c.llm, ttsc = c.tts;
-  if (!modelsLoaded && !document.activeElement.closest('#sec-models')) {
+  DigiDrafts.applied('llm',llm);
+  DigiDrafts.applied('tts',ttsc);
+  if (!modelDrafts.has('llm')) {
     $('llm-enabled').checked = !!llm.enabled;
     setVal('llm-mode', llm.mode || 'assist');
     setVal('llm-base', llm.base_url || '');
     setVal('llm-model', llm.model || '');
     setVal('llm-temp', llm.temperature ?? 0.4);
     setVal('llm-prompt', llm.system_prompt || '');
+  }
+  if (!modelDrafts.has('tts')) {
     $('tts-enabled').checked = !!ttsc.enabled;
     setVal('tts-base', ttsc.base_url || '');
     setVal('tts-model', ttsc.model || '');
     setVal('tts-voice', ttsc.voice || '');
     setVal('tts-format', ttsc.format || 'wav');
-    $('break-in-enabled').checked = !!(c.break_in && c.break_in.enabled);
-    $('break-in-soft').checked = !(c.break_in && c.break_in.soft === false);
-    modelsLoaded = true;
   }
   $('llm-key').placeholder = llm.api_key_set ? '已保存（留空不修改）' : '输入 API Key（本地服务可留空）';
   $('tts-key').placeholder = ttsc.api_key_set ? '已保存（留空不修改）' : '输入 API Key（本地服务可留空）';
@@ -389,8 +688,8 @@ function renderModels(s) {
     sel.innerHTML = voices.map((v) => `<option value="${esc(v.voice_id)}">${esc(v.label)}</option>`).join('');
     sel.dataset.build = voices.map((v) => v.voice_id).join(',');
   }
-  if (!document.activeElement.isSameNode(sel)) sel.value = c.voice_id || (voices[0] && voices[0].voice_id) || '';
-  renderAvatarGrid(c.avatars, c.avatar_id);
+  if (!modelDrafts.has('voice') && document.activeElement !== sel) sel.value = c.voice_id || (voices[0] && voices[0].voice_id) || '';
+  for (const group of ['voice','llm','tts']) DigiDrafts.restore(group);
 }
 async function loadAvatarTasks() {
   try {
@@ -400,7 +699,7 @@ async function loadAvatarTasks() {
       <td>${esc(t.task_id || t.id || '—')}</td><td>${esc(t.avatar_id || '—')}</td><td>${esc(t.model_type || t.model || '—')}</td>
       <td>${esc(t.progress ?? t.percent ?? '—')}</td><td>${esc(t.status || '—')}</td><td>${esc(t.error_msg || t.message || t.error || '')}</td>
     </tr>`).join('') : '<tr><td colspan="6" class="hint">暂无生成任务</td></tr>';
-  } catch (e) { /* 引擎未起时静默 */ }
+  } catch (e) { $('avatar-tasks-body').innerHTML = '<tr><td colspan="6">暂时无法获取任务，请检查引擎。</td></tr>'; }
 }
 
 async function waitStageReleased(maxMs) {
@@ -417,6 +716,7 @@ async function waitStageReleased(maxMs) {
 }
 
 async function openStage(copyOnly) {
+  if (lastSample?.health.transport === 'virtualcam') throw new Error('虚拟摄像头已接管输出，无需打开舞台');
   if (!copyOnly) {
     const st = await api('/v1/state');
     latest = st;
@@ -454,8 +754,8 @@ $('btn-login').onclick = async () => {
     if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
     $('login-pwd').value = '';
     hideLogin();
+    lastSample = null;
     refresh();
-    loadAvatarTasks();
   } catch (e) {
     $('login-msg').textContent = '登录失败：' + e.message;
   }
@@ -466,7 +766,7 @@ $('btn-logout').onclick = async () => { try { await fetch('/v1/logout', { method
 /* ---- live ---- */
 $('btn-open-stage').onclick = () => act(() => openStage(false));
 $('btn-copy-stage').onclick = () => act(() => openStage(true));
-$('btn-refresh').onclick = () => refresh();
+$('btn-refresh').onclick = () => { loadDetails(); refresh(); };
 $('btn-release-stage').onclick = () => act(async () => {
   if (!confirm('强制释放舞台登记会断开当前页面与引擎的会话关系；OBS 里的画面会停。确定吗？')) return '已取消';
   return api('/v1/stage/release', {});
@@ -481,11 +781,46 @@ $('btn-estop').onclick = () => act(async () => {
   return api('/v1/playout/actions', { action: 'estop' });
 });
 
+function verifyCard(title, skus, endpoint) {
+  const form = $('verify-card');
+  form.reset();
+  form.dataset.epoch = latest.card.card_epoch;
+  form.dataset.endpoint = endpoint;
+  form.dataset.room = roomId();
+  $('verify-title').textContent = title;
+  $('verify-sku').innerHTML = (skus.length > 1 ? '<option value="">请选择核对结果</option>' : '') +
+    skus.map(sku => '<option value="' + esc(sku) + '">' + esc(sku) + '</option>').join('');
+  form.hidden = false;
+  (skus.length > 1 ? $('verify-sku') : $('verify-id')).focus();
+}
+$('verify-cancel').onclick = () => { $('verify-card').hidden = true; };
+$('verify-card').onsubmit = ev => {
+  ev.preventDefault();
+  const form = ev.currentTarget;
+  const cardId = $('verify-id').value.trim(), evidence = $('verify-note').value.trim();
+  const sku = $('verify-sku').value;
+  const {room,epoch,endpoint} = form.dataset;
+  if (!sku || !cardId || !evidence || /^mock-/i.test(cardId)) {
+    feedback('请填写实际商品、平台卡 ID 及核对依据',true);
+    return;
+  }
+  act(async () => {
+    const data = await api(endpoint, {kind:'manual',room_id:room,expected_card_epoch:Number(epoch),
+      sku,card_id:cardId,observed_sku:sku,observed_card_id:cardId,evidence});
+    form.hidden = true;
+    return data;
+  });
+};
+
 $('card-buttons').addEventListener('click', (ev) => {
   const b = ev.target.closest('button[data-card]');
   if (!b) return;
   const sku = b.dataset.card;
-  act(() => api('/v1/catalog/rooms/set-card', { sku, card_id: `mock-${sku}` }));
+  if (latest.card_mode === 'manual') {
+    verifyCard('核对当前商品 ' + sku, [sku], '/v1/catalog/rooms/set-card');
+  } else if (latest.card_mode === 'mock') {
+    act(() => api('/v1/catalog/rooms/set-card', {sku, card_id:'mock-' + sku, expected_card_epoch:latest.card.card_epoch}));
+  }
 });
 
 /* ---- switches ---- */
@@ -493,7 +828,7 @@ $('btn-switch').onclick = () => act(async () => {
   const to = $('switch-to').value;
   if (!to) return '没有可切的目标 SKU';
   return api('/v1/catalog/switches', {
-    room_id: ROOM, to_sku: to,
+    room_id: roomId(), to_sku: to,
     expected_card_epoch: latest?.card?.card_epoch ?? null,
     request_id: crypto.randomUUID(),
   });
@@ -505,9 +840,16 @@ $('switch-body').addEventListener('click', (ev) => {
   const id = b.dataset.switch;
   const action = b.dataset.act;
   const sw = (latest?.switches || []).find((x) => x.id === id);
-  if (!sw) { show('找不到该切品事务，请刷新'); return; }
+  if (!sw) { feedback('找不到该切品事务，请刷新',true); return; }
   if (action === 'fail') {
     act(() => api(`/v1/catalog/switches/${id}/fail`, { reason: 'operator_cancel' }));
+    return;
+  }
+  if (latest.card_mode === 'manual' && (action === 'confirm' || action === 'reconcile')) {
+    const confirm = action === 'confirm';
+    verifyCard(confirm ? '核对切换后的商品' : '根据实际商品对账',
+      confirm ? [sw.to_sku] : [sw.from_sku,sw.to_sku],
+      '/v1/catalog/switches/' + id + (confirm ? '/confirmations' : '/reconcile'));
     return;
   }
   if (action === 'confirm') {
@@ -515,9 +857,9 @@ $('switch-body').addEventListener('click', (ev) => {
       const caps = await api('/v1/card-capabilities');
       if (!caps.can_verify) return '当前模式没有可核验的回执，不能确认；请人工对账或走平台回执';
       return api(`/v1/catalog/switches/${id}/confirmations`, {
-        kind: caps.mode === 'mock' ? 'mock' : 'manual',
+        kind: 'mock',
         observed_card_id: `mock-${sw.to_sku}`,
-        room_id: ROOM,
+        room_id: roomId(),
         expected_card_epoch: latest?.card?.card_epoch,
         evidence: '本地模拟回执',
       });
@@ -528,9 +870,9 @@ $('switch-body').addEventListener('click', (ev) => {
     const actual = window.prompt(`核对平台中控：实际看到的是哪个 SKU？（${sw.from_sku} / ${sw.to_sku}）`, sw.to_sku);
     if (!actual) return;
     const sku = actual.trim().toUpperCase();
-    if (![sw.from_sku, sw.to_sku].includes(sku)) { show('只能填本次事务的旧 SKU 或目标 SKU'); return; }
+    if (![sw.from_sku, sw.to_sku].includes(sku)) { feedback('只能填本次事务的旧 SKU 或目标 SKU',true); return; }
     act(() => api(`/v1/catalog/switches/${id}/reconcile`, {
-      room_id: ROOM, kind: 'mock', observed_card_id: `mock-${sku}`,
+      room_id: roomId(), kind:'mock', observed_card_id:'mock-' + sku,
       expected_card_epoch: latest?.card?.card_epoch, evidence: '人工目视核对平台中控',
     }));
   }
@@ -538,10 +880,10 @@ $('switch-body').addEventListener('click', (ev) => {
 
 /* ---- comments ---- */
 $('btn-send').onclick = () => act(() => api('/v1/events/comments', {
-  source: 'manual', room_id: ROOM, text: $('comment-text').value,
+  source: 'manual', room_id: roomId(), text: $('comment-text').value,
   event_id: crypto.randomUUID(), occurred_at: new Date().toISOString(),
 }));
-$('btn-preview').onclick = () => act(() => api('/v1/qa/preview', { text: $('comment-text').value, room_id: ROOM }));
+$('btn-preview').onclick = () => act(() => api('/v1/qa/preview', { text: $('comment-text').value, room_id: roomId() }));
 $('quick-comments').innerHTML = QUICK.map((t) => `<button data-quick="${esc(t)}">${esc(t)}</button>`).join('');
 $('quick-comments').addEventListener('click', (ev) => {
   const b = ev.target.closest('button[data-quick]');
@@ -551,10 +893,12 @@ $('quick-comments').addEventListener('click', (ev) => {
 
 /* ---- 视频号弹幕接收器 ---- */
 $('btn-dm-start').onclick = () => act(async () => {
+  const submitted = DigiDrafts.snapshot('dm');
   const r = await api('/v1/danmaku', {
     action: 'start', host: $('dm-host').value.trim(), port: Number($('dm-port').value),
     room: $('dm-room').value.trim(),
   });
+  submitted();
   dmInit = true;
   $('dm-result').textContent = `已启动：${r.receiver.url}`;
   return r;
@@ -571,26 +915,53 @@ $('btn-dm-copy').onclick = async () => {
   try { await navigator.clipboard.writeText(url); $('dm-result').textContent = '已复制：' + url; }
   catch (e) { $('dm-result').textContent = '复制失败，请手动选择地址'; }
 };
-$('btn-dm-test').onclick = async () => {
+let trialBusy = false;
+async function testComment(silent) {
+  if (trialBusy || (!silent && latest.mode === 'live')) return;
+  const body = {text:$('dm-text').value.trim(), nickname:$('dm-nickname').value.trim() || '模拟观众'};
+  const output = $('dm-result');
+  if (!body.text) { output.textContent = '请先输入虚构问题。'; return; }
+  trialBusy = true;
+  $('btn-dm-test').disabled = $('btn-dm-trial').disabled = true;
+  output.textContent = silent ? '正在试答，不会发声…' : '正在准备模拟播报…';
   try {
-    const r = await api('/v1/danmaku', {
-      action: 'test', text: $('dm-text').value, nickname: $('dm-nickname').value || '模拟观众',
-    });
-    $('dm-result').textContent = JSON.stringify(r.result || r, null, 2);
-    refresh();
+    const response = silent ? await api('/v1/qa/trial', body) :
+      await api('/v1/danmaku', {action:'test', ...body});
+    const r = response.result || response;
+    const ms = r.model_ms == null ? '' : ' · 模型用时 ' + (r.model_ms/1000).toFixed(1) + ' 秒';
+    const label = r.state === 'handoff' || r.state === 'asked' ? ' · 仅提示或追问' : '';
+    output.textContent = (silent ? '无声试答' : '模拟弹幕') + label + ms + '\n' + feedbackText(r);
   } catch (e) {
-    $('dm-result').textContent = '模拟失败：' + e.message;
+    output.textContent = (silent ? '试答失败 · ' : '模拟失败 · ') + e.message;
+  } finally {
+    trialBusy = false;
+    $('btn-dm-trial').disabled = false;
+    $('btn-dm-test').disabled = latest.mode === 'live';
+    refresh();
   }
-};
+}
+$('btn-dm-trial').onclick = () => testComment(true);
+$('btn-dm-test').onclick = () => testComment(false);
 
 /* ---- catalog ---- */
-$('btn-facts-refresh').onclick = () => refresh();
-$('fact-sku').onchange = () => renderFacts();
+$('btn-facts-refresh').onclick = () => loadDetails();
+$('fact-sku').onchange = () => {
+  for (const id of ['fact-value','fact-unit','fact-condition','fact-quote','fact-from','fact-to']) $(id).value = '';
+  $('fact-speakable').checked = true;
+  $('fact-field').selectedIndex = 0;
+  DigiDrafts.restore('fact',$('fact-sku').value,true);
+  renderFacts();
+};
 $('facts-body').addEventListener('click', (ev) => {
   const b = ev.target.closest('button[data-fact]');
   if (!b) return;
   const f = currentFacts().find((x) => x.field === b.dataset.fact);
   if (!f) return;
+  const sku = $('fact-sku').value;
+  if (DigiDrafts.get('fact',sku)) {
+    if (!confirm('载入这条资料会丢弃当前商品未提交的资料草稿。继续吗？')) return;
+    DigiDrafts.saved('fact',sku);
+  }
   $('fact-field').value = f.field;
   $('fact-value').value = f.value || '';
   $('fact-unit').value = f.unit || '';
@@ -600,32 +971,125 @@ $('facts-body').addEventListener('click', (ev) => {
   $('fact-to').value = f.valid_to || '';
   $('fact-speakable').checked = !!f.speakable;
   $('fact-value').focus();
-  show({ editing: f.field, sku: $('fact-sku').value, note: '修改后点保存会生成新资料版本' });
+  feedback('正在编辑 ' + $('fact-sku').value + ' 的商品资料');
 });
-$('btn-fact').onclick = () => act(() => api('/v1/catalog/facts', {
-  sku: $('fact-sku').value, field: $('fact-field').value, value: $('fact-value').value,
-  unit: $('fact-unit').value, condition: $('fact-condition').value,
-  source_quote: $('fact-quote').value, valid_from: $('fact-from').value,
-  valid_to: $('fact-to').value, speakable: $('fact-speakable').checked,
-}));
+$('btn-fact').onclick = () => act(async () => {
+  const sku = $('fact-sku').value, submitted = DigiDrafts.snapshot('fact',sku);
+  const r = await api('/v1/catalog/facts', {
+    sku, field: $('fact-field').value, value: $('fact-value').value,
+    unit: $('fact-unit').value, condition: $('fact-condition').value,
+    source_quote: $('fact-quote').value, valid_from: $('fact-from').value,
+    valid_to: $('fact-to').value, speakable: $('fact-speakable').checked,
+  });
+  submitted();
+  return r;
+});
 
 /* ---- studio ---- */
+function markScriptDraft() {
+  $('script-editor').dataset.edited = '1';
+  $('script-approved').checked = false;
+  $('script-review-dates').hidden = true;
+  $('script-review-status').textContent = '稿件已修改，正式使用前请重新核对';
+}
+$('script-editor').oninput = markScriptDraft;
+$('script-approved').onchange = () => {
+  $('script-editor').dataset.edited = '1';
+  $('script-review-dates').hidden = !$('script-approved').checked;
+};
+$('script-until').oninput = () => { $('script-editor').dataset.edited = '1'; };
 $('script-sku').onchange = () => renderScriptEditor(true);
-$('btn-script-load').onclick = () => renderScriptEditor(true);
+$('btn-script-add').onclick = () => {
+  const editor = $('script-editor');
+  if (!$('script-sku').value) return feedback('请先选择商品');
+  const n = editor.querySelectorAll('textarea').length;
+  const label = document.createElement('label'), area = document.createElement('textarea');
+  label.textContent = '第 ' + (n + 1) + ' 段';
+  area.rows = 3;
+  area.dataset.script = String(n);
+  markScriptDraft();
+  editor.append(label,area);
+  DigiDrafts.writeScript();
+  area.focus();
+};
+$('btn-script-load').onclick = () => {
+  const sku = $('script-sku').value;
+  if (DigiDrafts.get('script',sku) && !confirm('重新载入原稿会丢弃这份本机草稿。继续吗？')) return;
+  DigiDrafts.saved('script',sku);
+  renderScriptEditor(true);
+  loadDetails();
+};
 $('btn-script-save').onclick = () => act(async () => {
   const texts = [...document.querySelectorAll('#script-editor textarea')].map((t) => t.value.trim()).filter(Boolean);
   if (!texts.length) return '至少保留一段脚本';
-  const r = await api('/v1/catalog/scripts', { sku: $('script-sku').value, texts });
-  if (catalog) catalog.scripts = r.scripts;
-  renderScriptEditor(true);
+  const sku = $('script-sku').value;
+  const box = $('script-editor');
+  if (!sku || sku !== box.dataset.sku) throw new Error('请重新选择商品');
+  const conflict = DigiDrafts.scriptNote(sku);
+  if (conflict && !confirm('原稿已经更新。确定用这份草稿覆盖最新讲稿吗？')) return '已保留草稿';
+  const submitted = DigiDrafts.snapshot('script',sku);
+  const approved = $('script-approved').checked;
+  if (approved && Number(box.dataset.version) !== Number(catalog.version)) {
+    markScriptDraft();
+    box.dataset.version = String(catalog.version);
+    throw new Error('商品资料已更新，请重新核对后再勾选正式讲稿。');
+  }
+  const until = approved ? $('script-until').value : '';
+  if (approved && !until) throw new Error('请选择讲稿核对有效期');
+  const r = await api('/v1/catalog/scripts', {sku,texts,approved_until:until,
+    expected_version:Number(catalog.version)});
+  if (catalog) {
+    catalog.scripts = r.scripts;
+    catalog.version = r.version;
+    const product = catalog.products.find(p => p.sku === sku);
+    if (product) product.script_review = r.review;
+  }
+  const saved = submitted();
+  if (!saved) DigiDrafts.rebase(sku,texts);
+  if ($('script-sku').value === sku) {
+    if (saved) renderScriptEditor(true);
+    else {
+      box.dataset.version = String(r.version);
+      box.dataset.original = JSON.stringify(texts);
+      DigiDrafts.scriptNote(sku);
+    }
+  }
   return r;
 });
+function editProduct(product) {
+  if (DigiDrafts.get('product') && !confirm('当前表单有未提交的草稿。确定丢弃草稿并切换表单吗？')) return;
+  DigiDrafts.saved('product');
+  $('product-sku').value = product?.sku || '';
+  $('product-name').value = product?.name || '';
+  $('product-aliases').value = (product?.aliases || []).join(', ');
+  $('product-status').value = product?.status === 'active' ? 'active' : 'draft';
+  if (product) {
+    $('script-sku').value = product.sku;
+    renderScriptEditor(true);
+    if (product.status === 'test') feedback('这是演练商品，保存修改时将按所选状态更新。');
+  }
+  $(product ? 'product-name' : 'product-sku').focus();
+}
+$('products-body').addEventListener('click',e=>{
+  const button = e.target.closest('[data-edit-sku]');
+  if (!button) return;
+  const product = catalog?.products.find(p=>p.sku===button.dataset.editSku);
+  if (product) editProduct(product);
+});
+$('clear-product').onclick = () => editProduct(null);
+$('answer-mode').onclick = () => requestAnimationFrame(()=>requestAnimationFrame(()=>{
+  if (page === 'sec-models') $('answer-config').scrollIntoView({block:'start'});
+}));
 $('btn-product').onclick = () => act(async () => {
+  const submitted = DigiDrafts.snapshot('product');
   const r = await api('/v1/catalog/products', {
     sku: $('product-sku').value, name: $('product-name').value,
     aliases: $('product-aliases').value, status: $('product-status').value,
   });
-  $('product-sku').value = ''; $('product-name').value = ''; $('product-aliases').value = '';
+  if (submitted()) {
+    $('product-sku').value = ''; $('product-name').value = ''; $('product-aliases').value = '';
+    $('product-status').value = 'draft';
+  }
   return r;
 });
 $('btn-clear-queue').onclick = () => act(async () => {
@@ -640,16 +1104,16 @@ $('avatar-grid').addEventListener('click', (ev) => {
   if (b.textContent.includes('当前形象')) return;
   act(async () => {
     const r = await api('/v1/avatars/select', { avatar_id: b.dataset.avatar });
-    modelsLoaded = false;
     return r;
   });
 });
 $('btn-engine-restart').onclick = () => {
-  if (!confirm('重启引擎会断开当前舞台并清空 WebRTC 会话。\n\n确定重启以应用新形象吗？重启后需要重新打开舞台。')) return;
+  if (!confirm('重启引擎会断开当前舞台并清空 WebRTC 会话。\n\n确定重启以应用新形象吗？重启后等待虚拟摄像头恢复，或重新打开 WebRTC 舞台。')) return;
   act(async () => {
     $('avatar-task-msg').textContent = '正在重启引擎（最多 60 秒）…';
     const r = await api('/v1/engine/restart', {});
     $('avatar-task-msg').textContent = r.note || '引擎已重启';
+    stageUrl = '';
     $('stage-link').value = '';
     return r;
   });
@@ -677,14 +1141,15 @@ $('avatar-form').addEventListener('submit', async (ev) => {
     $('avatar-task-msg').textContent = '提交失败：' + e.message;
   }
 });
-$('btn-avatar-refresh').onclick = () => { modelsLoaded = false; refresh(); loadAvatarTasks(); };
+$('btn-avatar-refresh').onclick = () => loadDetails();
 
 /* ---- voices / llm / tts ---- */
 $('btn-voice-select').onclick = () => act(async () => {
+  const submitted = DigiDrafts.snapshot('voice');
   const custom = $('voice-custom').value.trim();
   const vid = custom || $('voice-select').value;
   const r = await api('/v1/voices/select', { voice_id: vid, custom: !!custom });
-  $('voice-custom').value = '';
+  if (submitted()) { modelDrafts.delete('voice'); $('voice-custom').value = ''; }
   $('voice-msg').textContent = `已应用 ${r.voice_id}（下一句起生效）`;
   return r;
 });
@@ -695,6 +1160,7 @@ $('btn-voice-preview').onclick = () => act(async () => {
   return r;
 });
 $('btn-llm-save').onclick = () => act(async () => {
+  const submitted = DigiDrafts.snapshot('llm');
   const p = {
     enabled: $('llm-enabled').checked, mode: $('llm-mode').value,
     base_url: $('llm-base').value.trim(), model: $('llm-model').value.trim(),
@@ -704,20 +1170,23 @@ $('btn-llm-save').onclick = () => act(async () => {
   const key = $('llm-key').value.trim();
   if (key) p.api_key = key;
   const r = await api('/v1/models/llm/save', p);
-  $('llm-key').value = '';
+  if ($('llm-key').value.trim() === key) $('llm-key').value = '';
   $('llm-msg').textContent = '已保存';
-  modelsLoaded = false;
+  DigiDrafts.applied('llm',p);
+  if (submitted() && !DigiDrafts.hasPendingSettings('llm')) modelDrafts.delete('llm');
   return r;
+});
+$('break-in-ready').onchange = () => { $('break-in-enabled').dataset.edited = '1'; };
+$('break-in-soft').addEventListener('change', () => {
+  $('break-in-ready').disabled = $('break-in-soft').checked;
 });
 $('btn-break-in').onclick = () => act(async () => {
   const r = await api('/v1/break-in', {
     enabled: $('break-in-enabled').checked,
     soft: $('break-in-soft').checked,
+    wait_ready: $('break-in-ready').checked,
   });
-  const b = r.break_in || {};
-  $('result').textContent = '弹幕优先：' + (b.enabled ? '已开启' : '已关闭')
-    + '（' + (b.soft ? '等当前这句说完再答，不掐断话术' : '立刻打断当前句') + '；答完自动恢复讲解）';
-  modelsLoaded = false;
+  delete $('break-in-enabled').dataset.edited;
   return r;
 });
 
@@ -733,6 +1202,7 @@ $('btn-llm-test').onclick = () => act(async () => {
   }
 });
 $('btn-tts-save').onclick = () => act(async () => {
+  const submitted = DigiDrafts.snapshot('tts');
   const p = {
     enabled: $('tts-enabled').checked, base_url: $('tts-base').value.trim(),
     model: $('tts-model').value.trim(), voice: $('tts-voice').value.trim(),
@@ -741,9 +1211,10 @@ $('btn-tts-save').onclick = () => act(async () => {
   const key = $('tts-key').value.trim();
   if (key) p.api_key = key;
   const r = await api('/v1/models/tts/save', p);
-  $('tts-key').value = '';
+  if ($('tts-key').value.trim() === key) $('tts-key').value = '';
   $('tts-msg').textContent = '已保存';
-  modelsLoaded = false;
+  DigiDrafts.applied('tts',p);
+  if (submitted() && !DigiDrafts.hasPendingSettings('tts')) modelDrafts.delete('tts');
   return r;
 });
 $('btn-tts-test').onclick = () => act(async () => {
@@ -758,13 +1229,58 @@ $('btn-tts-test').onclick = () => act(async () => {
   }
 });
 
-/* ---- help ---- */
-$('btn-help').onclick = () => { $('help-modal').hidden = false; };
-$('btn-help-close').onclick = () => { $('help-modal').hidden = true; };
-$('help-modal').addEventListener('click', (ev) => { if (ev.target === $('help-modal')) $('help-modal').hidden = true; });
+/* ---- 总控台 ---- */
+$('mobile-logout').onclick = $('btn-logout').onclick;
+$('btn-help').onclick = () => { $('help-modal').hidden = false; $('btn-help-close').focus(); };
+$('btn-help-close').onclick = () => { $('help-modal').hidden = true; $('btn-help').focus(); };
+$('help-modal').addEventListener('click', ev => { if (ev.target === $('help-modal')) $('btn-help-close').click(); });
+document.addEventListener('keydown', ev => {
+  if (!$('help-modal').hidden && ev.key === 'Escape') $('btn-help-close').click();
+});
+for (const id of ['break-in-enabled','break-in-soft']) {
+  $(id).onchange = () => { $('break-in-enabled').dataset.edited = '1'; };
+}
+$('quick-send').onsubmit = async ev => {
+  ev.preventDefault();
+  const input = $('quick-text'), status = $('quick-status'), button = $('quick-send').querySelector('button');
+  const text = input.value.trim();
+  if (!text || button.disabled) return;
+  button.disabled = true;
+  status.hidden = false;
+  status.textContent = '正在处理…';
+  try {
+    const result = await api('/v1/events/comments', {
+      source:'manual',room_id:roomId(),text,event_id:crypto.randomUUID(),occurred_at:new Date().toISOString(),
+    });
+    status.textContent = result.answer || feedbackText(result);
+    if (input.value.trim() === text) input.value = '';
+    refresh();
+  } catch (e) { status.textContent = '发送失败 · ' + e.message; }
+  finally { button.disabled = false; }
+};
 
-/* ---- boot ---- */
-api('/v1/state').then(() => { hideLogin(); refresh(); loadAvatarTasks(); })
-  .catch(() => showLogin('请输入操作口令。'));
-setInterval(() => { if (authed) refresh(); }, 2000);
-setInterval(() => { if (authed) loadAvatarTasks(); }, 8000);
+Studio.mount();
+DigiDrafts.mount();
+ScriptImporter.mount();
+Showcase.mount();
+DigiDesktop.mount();
+document.querySelectorAll('section table').forEach(table => {
+  const wrap = document.createElement('div');
+  wrap.className = 'table-wrap';
+  table.before(wrap);
+  wrap.append(table);
+});
+navigate();
+window.addEventListener('hashchange',navigate);
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(timer);
+  if (!document.hidden && authed) refresh();
+});
+api('/v1/dashboard').then(sample => {
+  lastSample = sample;
+  hideLogin();
+  draw(sample);
+  loadDetails();
+  $('sync').textContent = '已同步 ' + new Date().toTimeString().slice(0,8);
+  timer = setTimeout(refresh,2000);
+}).catch(e => showLogin(e.message === '未登录' ? '' : e.message));

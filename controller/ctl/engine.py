@@ -52,6 +52,22 @@ class Engine:
             raise EngineError("/api/admin/sessions 返回格式不符")
         return [str(item.get("sessionid")) for item in items]
 
+    def session_info(self):
+        """引擎会话明细（含 transport）：virtualcam 直出时靠 transport 识别无浏览器会话。"""
+        req = urllib.request.Request(self.base + "/api/admin/sessions",
+                                     headers={"Host": self.base.split("://", 1)[1]})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            raise EngineError(f"/api/admin/sessions HTTP {e.code}")
+        except Exception as e:
+            raise EngineError(f"/api/admin/sessions 不可达：{e}")
+        items = (data.get("data") or {}).get("sessions") if isinstance(data, dict) else None
+        if items is None:
+            raise EngineError("/api/admin/sessions 返回格式不符")
+        return [item for item in items if isinstance(item, dict)]
+
     def ping(self):
         """不依赖 stage 会话的真实可达性探测。"""
         req = urllib.request.Request(self.base + "/", headers={"Host": self.base.split("://", 1)[1]})
@@ -78,17 +94,29 @@ class Engine:
             return bool(d.get("speaking"))
         return bool(d)
 
-    def speak_audio(self, sessionid, wav_bytes, timeout=60):
-        """把 16k/mono/16bit PCM WAV 交给引擎驱动数字人（外部 TTS 用）。"""
+    def speak_audio(self, sessionid, wav_bytes, timeout=60, text=None):
+        """把 16k/mono/16bit PCM WAV 交给引擎驱动数字人（外部 TTS 用）。
+
+        text 是可选的旁路字段：引擎只按音频说话，不看它；带上是为了让
+        /humanaudio 请求可追溯（测试替身、日志排查都需要知道"这句是什么"）。
+        """
         boundary = "----digilive" + uuid.uuid4().hex
         b = boundary.encode()
-        body = b"".join([
+        parts = [
             b"--", b, b"\r\nContent-Disposition: form-data; name=\"sessionid\"\r\n\r\n",
             str(sessionid).encode(), b"\r\n",
+        ]
+        if text:
+            parts += [
+                b"--", b, b"\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\n",
+                str(text).encode("utf-8"), b"\r\n",
+            ]
+        parts += [
             b"--", b, b"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n",
             b"Content-Type: audio/wav\r\n\r\n", wav_bytes, b"\r\n",
             b"--", b, b"--\r\n",
-        ])
+        ]
+        body = b"".join(parts)
         req = urllib.request.Request(self.base + "/humanaudio", data=body, method="POST",
                                      headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
                                               "Host": self.base.split("://", 1)[1]})

@@ -10,6 +10,8 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -21,7 +23,7 @@ os.environ["CTL_DB"] = str(Path(_TMP) / "t.db")
 os.environ["CTL_DATA"] = _TMP
 os.environ["CTL_CATALOG"] = str(ROOT / "state" / "catalog.json")
 
-from ctl import playout, store  # noqa: E402
+from ctl import danmaku, playout, store, web  # noqa: E402
 
 # store 在导入时就把 DB_PATH 绑定了，之后还原环境变量即可；
 # 否则同进程跑其他测试文件时会读到这里的临时库。
@@ -44,7 +46,7 @@ class ScriptedEngine:
         self.interrupts = 0
 
     def sessions(self):
-        return [9001]
+        return ["9001"]
 
     def speaking(self, sid):
         with self.lock:
@@ -56,9 +58,9 @@ class ScriptedEngine:
             self.until = time.time() + 1.2   # 每句 1.2 秒，够轮询看到“正在说”
         return {"code": 0}
 
-    def speak_audio(self, sid, data, timeout=60):
+    def speak_audio(self, sid, data, timeout=60, text=None):
         with self.lock:
-            self.calls.append(f"<audio {len(data)}>")
+            self.calls.append(text or f"<audio {len(data)}>")
             self.until = time.time() + 1.2
         return {"code": 0}
 
@@ -87,6 +89,8 @@ class BreakInPlayoutTest(unittest.TestCase):
                 conn.execute("DELETE FROM audit")
             finally:
                 conn.close()
+        store.set_run_state(estop=False, hold=False)
+        store.config_update({"llm": {"enabled": False}})
         store.stage_set(clear_session=True, state="stopped")
         store.set_room_card("rehearsal", SKU, f"mock-{SKU}", 1, "confirmed", "mock")
         store.set_scripts([{"sku": SKU, "text": "这是一段讲解话术。"}])
@@ -187,6 +191,240 @@ class BreakInPlayoutTest(unittest.TestCase):
         p.resume_script()
         self.assertTrue(p.loop, "答完应恢复自动轮播")
         self.assertFalse(p._resume_loop_after_answer, "恢复后标记应清掉")
+
+    def test_hard_break_during_start_and_speech(self):
+        """打断可能发生在提交后、第一次开口前，也可能在说话中。旧任务不能再更新状态。"""
+        self._live()
+        for starting in (True, False):
+            with self.subTest(starting=starting):
+                p = self._playout()
+                p.set_loop(True)
+                row = store.utterance_add("script_batch", "待打断的讲解")
+                original = self.engine.speaking
+                reached = threading.Event()
+
+                def speaking(sid):
+                    if self.engine.calls and p.current:
+                        reached.set()
+                        if starting:
+                            return False
+                    return original(sid)
+
+                with patch.object(self.engine, "speaking", speaking):
+                    worker = threading.Thread(target=p._play, args=(store.claim_utterance(),), daemon=True)
+                    worker.start()
+                    self.assertTrue(reached.wait(2))
+                    p.break_in_for_answer(soft=False)
+                    worker.join(1)
+                    self.assertFalse(worker.is_alive(), "打断后不应再等 15 秒起播超时")
+                final = store.get_utterance(row["id"])
+                self.assertEqual((final["state"], final["reason"]), ("canceled", "break_in"))
+                self.assertFalse(p.safe_hold)
+                self.assertIsNone(p.current)
+
+    def test_forward_with_slow_answer_and_prefetched_script(self):
+        """走视频号回调和真实排播线程。模拟 LLM 较慢，预排讲解必须等回答播完。"""
+        self._live()
+        p = self._playout()
+        p.set_loop(True)
+        store.config_update({"break_in": {"enabled": True, "soft": False},
+                             "llm": {"enabled": True, "mode": "primary"}})
+        receiver = danmaku.WxliveReceiver()
+        receiver._on_comment = web._wxlive_comment
+        first = store.utterance_add("script_batch", "原讲解", priority=1)
+        store.utterance_add("script_batch", "预排讲解", priority=1)
+        audio = Path(_TMP) / "answer.wav"
+        audio.write_bytes(b"test audio")
+
+        def wait_until(fn, timeout=3):
+            deadline = time.monotonic() + timeout
+            while not fn():
+                self.assertLess(time.monotonic(), deadline, (p.snapshot(), self.engine.calls))
+                time.sleep(0.01)
+
+        def slow_reply(*args):
+            self.assertEqual(self.engine.interrupts, 1)
+            time.sleep(0.65)
+            return "弹幕回答"
+
+        with patch.object(web, "STATE", SimpleNamespace(playout=p)), \
+                patch.object(web.llm, "answer", slow_reply), \
+                patch.object(playout.edge_tts, "synthesize", return_value=(str(audio), 1.2)):
+            # 只启动排播线程，预排的下一组已在库中，避免联网预合成。
+            p._thread.start()
+            try:
+                wait_until(lambda: store.get_utterance(first["id"])["spoke_at"])
+                event = {"seq": "break-" + str(time.monotonic_ns()), "decoded_type": "comment",
+                         "content": "这个多重？", "nickname": "测试"}
+                result = receiver.ingest({"events": [event]})["results"][0]
+                self.assertEqual(result.get("break_in"), "hard", result)
+                wait_until(lambda: len(self.engine.calls) >= 2)
+                self.assertEqual(self.engine.calls, ["原讲解", "弹幕回答"])
+                self.assertFalse(p.loop)
+                wait_until(lambda: len(self.engine.calls) >= 3)
+                self.assertEqual(self.engine.calls[2], "预排讲解")
+                self.assertEqual(store.get_utterance(result["utterance_id"])["state"], "played")
+                self.assertEqual(store.get_utterance(first["id"])["reason"], "break_in")
+                self.assertTrue(p.loop)
+                self.assertFalse(p.safe_hold)
+            finally:
+                p.stop()
+                self.engine.interrupt("9001")
+                p._thread.join(2)
+                self.assertFalse(p._thread.is_alive())
+
+    def test_multiple_preparations_and_expired_reply(self):
+        self._live()
+        p = self._playout()
+        p.set_loop(True)
+        script = store.utterance_add("script_batch", "下一组", priority=1)
+        with p.preparing_answer(soft=False):
+            with p.preparing_answer(soft=False):
+                reply = store.utterance_add("handoff", "已过期", expires_seconds=-10)
+            self.assertFalse(p.loop)
+            p._play(p._claim_next())
+            self.assertEqual(store.get_utterance(reply["id"])["reason"], "expired")
+            self.assertIsNone(p._claim_next())
+        self.assertEqual(p._claim_next()["id"], script["id"])
+        self.assertTrue(p.loop)
+
+    def test_queue_full_does_not_leave_loop_off(self):
+        self._live()
+        p = self._playout()
+        p.set_loop(True)
+        script = store.utterance_add("script", "预排讲解")
+        with patch.object(web, "STATE", SimpleNamespace(playout=p)), patch.object(web, "MAX_QUEUE", 1):
+            with self.assertRaises(BufferError):
+                web._wxlive_comment("rehearsal", "这个多重？", "测试", str(time.monotonic_ns()))
+        self.assertEqual(p._claim_next()["id"], script["id"])
+        self.assertTrue(p.loop)
+
+    def test_explicit_loop_off_and_estop_override_automatic_resume(self):
+        self._live()
+        p = self._playout()
+        p.set_loop(True)
+        with p.preparing_answer(soft=False):
+            p.set_loop(False)
+        self.assertIsNone(p._claim_next())
+        self.assertFalse(p.loop)
+        p.set_loop(True)
+        with p.preparing_answer(soft=False):
+            p.emergency_stop()
+        p.resume()
+        self.assertIsNone(p._claim_next())
+        self.assertFalse(p.loop)
+
+    def test_estop_while_waiting_for_speech_and_immediate_resume(self):
+        self._live()
+        p = self._playout()
+        p.set_loop(True)
+        row = store.utterance_add("script", "调度已提交")
+        submitted = threading.Event()
+
+        def no_speech(sid):
+            if p.current:
+                submitted.set()
+            return False
+
+        with patch.object(self.engine, "speaking", no_speech):
+            worker = threading.Thread(target=p._play, args=(p._claim_next(),), daemon=True)
+            worker.start()
+            self.assertTrue(submitted.wait(2))
+            p.emergency_stop()
+            p.resume()
+            worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(store.get_utterance(row["id"])["reason"], "estop")
+        self.assertFalse(p.safe_hold)
+        self.assertFalse(p.loop)
+
+    def test_break_between_claim_and_submission(self):
+        self._live()
+        p = self._playout()
+        p.set_loop(True)
+        row = store.utterance_add("script", "已取出的讲解")
+        claimed = p._claim_next()
+        with p.preparing_answer(soft=True):
+            p._play(claimed)
+        self.assertFalse(self.engine.calls)
+        self.assertEqual(store.get_utterance(row["id"])["reason"], "break_in")
+
+    def test_interrupt_failure_keeps_script_and_uses_soft_ttl(self):
+        self._live()
+        p = self._playout()
+        p.set_loop(True)
+        p.current = {"id": "current", "kind": "script_batch"}
+        store.config_update({"break_in": {"enabled": True, "soft": False}})
+        with patch.object(web, "STATE", SimpleNamespace(playout=p)), \
+                patch.object(self.engine, "interrupt", side_effect=playout.EngineError("offline")):
+            out = web._wxlive_comment("rehearsal", "这个多重？", "测试", str(time.monotonic_ns()))
+        self.assertEqual(out["break_in"], "soft")
+        self.assertIsNotNone(p.current)
+        self.assertFalse(p._interrupted.is_set())
+        reply = store.get_utterance(out["utterance_id"])
+        self.assertGreater((store._parse_time(reply["expires_at"]) - store.now()).total_seconds(), 180)
+
+    def test_estop_during_llm_discards_late_result(self):
+        self._live()
+        p = self._playout()
+        p.set_loop(True)
+        store.config_update({"llm": {"enabled": True, "mode": "primary"}})
+
+        def late_reply(*args):
+            p.emergency_stop()
+            p.resume()
+            return "急停之前的回答"
+
+        with patch.object(web, "STATE", SimpleNamespace(playout=p)), patch.object(web.llm, "answer", late_reply):
+            result = web._wxlive_comment("rehearsal", "这个多重？", "测试", str(time.monotonic_ns()))
+        self.assertEqual(result["reason"], "run_changed")
+        self.assertEqual(store.pending_count(), 0)
+        self.assertFalse(p.loop)
+
+    def test_estop_during_synthesis_prevents_late_playback(self):
+        self._live()
+        p = self._playout()
+        row = store.utterance_add("answer", "旧回答")
+        started = threading.Event()
+        release = threading.Event()
+        stopped = threading.Event()
+
+        def synthesize(*args):
+            started.set()
+            release.wait(3)
+            return b"audio", 1.0
+
+        def stop_and_resume():
+            p.emergency_stop()
+            p.resume()
+            stopped.set()
+
+        with patch.object(p, "_answer_audio", synthesize):
+            worker = threading.Thread(target=p._play, args=(p._claim_next(),), daemon=True)
+            worker.start()
+            self.assertTrue(started.wait(2))
+            stopper = threading.Thread(target=stop_and_resume, daemon=True)
+            stopper.start()
+            try:
+                self.assertTrue(stopped.wait(1), "急停不应等待语音合成")
+            finally:
+                release.set()
+                worker.join(2)
+                stopper.join(2)
+        self.assertFalse(self.engine.calls)
+        self.assertEqual(store.get_utterance(row["id"])["reason"], "estop")
+
+    def test_silent_comment_never_interrupts(self):
+        self._live()
+        p = self._playout()
+        p.set_loop(True)
+        p.current = {"id": "script", "kind": "script"}
+        store.config_update({"break_in": {"enabled": True, "soft": False}})
+        with patch.object(web, "STATE", SimpleNamespace(playout=p)):
+            out = web._wxlive_comment("rehearsal", "今天天气怎么样", "测试", str(time.monotonic_ns()))
+        self.assertEqual(out["state"], "silent")
+        self.assertTrue(p.loop)
+        self.assertEqual(self.engine.interrupts, 0)
 
     # ---------- 多问题排队 ----------
     def test_claim_utterance_is_fifo_within_same_second(self):

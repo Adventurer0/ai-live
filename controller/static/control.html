@@ -2,93 +2,248 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>DigiLive 商品直播控制台</title>
+<title>DigiLive 数字人直播工作台</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/static/style.css">
 </head>
-<body>
-<header>
-  <div class="brand">
-    <h1>DigiLive · 商品直播控制台</h1>
-    <span class="sub">本机演练 · 不自动开播 · 全部功能在下方展开</span>
-  </div>
-  <div class="ops">
-    <button id="btn-help">使用说明</button>
-    <button id="btn-open-stage">打开舞台（给 OBS）</button>
-    <button id="btn-copy-stage">生成并复制舞台链接</button>
-    <button id="btn-refresh">刷新</button>
-    <button id="btn-logout">退出登录</button>
-  </div>
-  <div class="pills">
-    <span class="pill" id="p-engine">引擎：检查中</span>
-    <span class="pill" id="p-stage">舞台：无</span>
-    <span class="pill" id="p-card">商品卡：未确认</span>
-    <span class="pill" id="p-playout">排播：空闲</span>
-    <span class="pill" id="p-run">运行：—</span>
-    <span class="pill" id="p-catalog">资料：—</span>
-  </div>
-</header>
-
+<body class="locked">
 <div id="login">
   <div class="card">
+    <div class="brand"><span class="logo" data-icon="wave"></span>DigiLive</div>
     <h2>操作员登录</h2>
-    <p>口令保存在 <code>data/operator-password.txt</code>（首次启动随机生成，也可用环境变量 <code>CTL_OPERATOR_PASSWORD</code> 指定）。登录后本页所有功能都会展开显示。</p>
-    <input id="login-pwd" type="password" placeholder="操作口令" autocomplete="current-password">
-    <button id="btn-login" class="primary">登录</button>
-    <div id="login-msg" class="hint"></div>
+    <p>使用本机口令进入数字人直播控制台。</p>
+    <label for="login-pwd">操作口令</label>
+    <input id="login-pwd" type="password" placeholder="请输入操作口令" autocomplete="current-password">
+    <button id="btn-login" class="primary">进入控制台</button>
+    <div id="login-msg" role="alert"></div>
+    <p class="hint">首次启动后可在 <code>data/operator-password.txt</code> 查看口令。</p>
   </div>
 </div>
 
-<nav class="toc" aria-label="功能导航">
-  <a href="#sec-live">直播总控</a>
-  <a href="#sec-switch">切品事务</a>
-  <a href="#sec-comments">弹幕与问答</a>
-  <a href="#sec-danmaku">视频号弹幕</a>
-  <a href="#sec-catalog">商品资料</a>
-  <a href="#sec-studio">商品与脚本</a>
-  <a href="#sec-avatar">数字人形象</a>
-  <a href="#sec-models">声音与大模型</a>
-  <a href="#sec-queue">播报队列</a>
-  <a href="#sec-utter">最近播报</a>
-  <a href="#sec-audit">操作记录</a>
-  <a href="#sec-system">系统与功能清单</a>
-</nav>
-
+<div class="workspace">
+<aside>
+  <div class="brand"><span class="logo" data-icon="wave"></span>DigiLive</div>
+  <nav aria-label="功能导航">
+    <span>直播工作台</span>
+    <a href="#sec-live" data-icon="radio">直播总控</a>
+    <a href="#sec-comments" data-icon="bubble">弹幕问答</a>
+    <a href="#sec-queue" data-icon="queue">播报队列</a>
+    <a href="#sec-switch" data-icon="swap">商品切换</a>
+    <span>内容管理</span>
+    <a href="#sec-studio" data-icon="box">商品与脚本</a>
+    <a href="#sec-catalog" data-icon="book">商品资料</a>
+    <a href="#sec-avatar" data-icon="user">数字人形象</a>
+    <span>设置与记录</span>
+    <a href="#sec-models" data-icon="mic">声音与大模型</a>
+    <a href="#sec-danmaku" data-icon="plug">弹幕接入</a>
+    <a href="#sec-system" data-icon="settings">输出与系统</a>
+    <a href="#sec-audit" data-icon="history">操作记录</a>
+  </nav>
+  <div class="account">
+    <span class="account-icon" data-icon="user"></span>
+    <div>操作员<small id="room-name">本机控制台</small></div>
+    <button class="icon-only" id="btn-logout" title="退出登录" aria-label="退出登录" data-icon="logout"></button>
+  </div>
+</aside>
+<div class="desk">
+<header>
+  <h1 id="page-title">直播总控</h1>
+  <span id="mode">连接中</span>
+  <div class="ops">
+    <span id="sync" role="status">同步中</span>
+    <button id="draft-status" class="quiet-tool" data-icon="cloud" title="查看本机自动保存的草稿" aria-label="查看草稿"><span>自动保存</span></button>
+    <button id="btn-refresh" class="icon-only" title="刷新" aria-label="刷新" data-icon="refresh"></button>
+    <button id="btn-help" class="icon-only" title="使用说明" aria-label="使用说明" data-icon="help"></button>
+    <div class="app-tools" id="app-tools" hidden>
+      <button class="quiet-tool" id="tray-hide" data-icon="tray" title="隐藏到托盘，保持运行" aria-label="隐藏到托盘"><span>托盘</span></button>
+      <button class="quiet-tool" id="app-quit" data-icon="power" title="停止排播并全部退出 DigiLive" aria-label="全部退出 DigiLive"><span>全部退出</span></button>
+    </div>
+    <button id="btn-estop" class="danger" data-icon="stop" title="停止播报并清空队列">急停</button>
+  </div>
+</header>
 <main>
-  <section id="sec-live" class="wide">
-    <h2>直播总控</h2>
-    <p id="hold-banner" class="alert" style="display:none"></p>
-    <div class="row">
-      <button id="btn-pause">暂停排播</button>
-      <button id="btn-resume" class="primary">继续 / 解除保持</button>
-      <button id="btn-loop-on">开启循环讲解</button>
-      <button id="btn-loop-off">停止循环</button>
-      <button id="btn-skip">跳过当前句</button>
-      <button id="btn-estop" class="danger">急停（清空队列）</button>
+  <div id="startup-status" class="notice" role="status" hidden><span></span><a href="#sec-system">检查输出</a></div>
+  <p id="sync-error" class="alert" role="alert" hidden></p>
+  <p id="hold-banner" class="alert" role="alert" hidden></p>
+  <a id="sh-live" href="#sec-switch" class="notice" hidden></a>
+  <section id="sec-live">
+    <div class="indicators panel">
+      <a href="#sec-system"><i data-icon="cpu"></i><div>数字人引擎<strong id="p-engine">检测中</strong></div></a>
+      <a href="#sec-system"><i data-icon="camera"></i><div>画面输出<strong id="p-stage">检测中</strong></div></a>
+      <a href="#sec-danmaku"><i data-icon="bubble"></i><div>弹幕接收<strong id="p-receiver">检测中</strong></div></a>
+      <a href="#sec-switch"><i data-icon="box"></i><div>当前商品<strong id="p-card">未选择</strong></div></a>
     </div>
-    <div class="row">
-      <label class="inline">舞台链接</label>
-      <input id="stage-link" readonly placeholder="点“生成并复制舞台链接”后出现在这里（给 OBS 浏览器源）">
-      <button id="btn-release-stage" class="danger">强制释放舞台会话</button>
+    <div class="live-grid">
+      <article class="panel player">
+        <div class="panel-title">
+          <h2 data-icon="wave">播报控制</h2>
+          <a href="#sec-system">输出设置 <span data-icon="chevron"></span></a>
+        </div>
+        <div class="on-air">
+          <a href="#sec-avatar" class="portrait" title="查看数字人形象">
+            <span data-icon="user"></span><img alt="" id="current-avatar" hidden>
+            <span id="avatar-name">形象预览</span>
+          </a>
+          <div class="cue">
+            <div class="headline"><strong id="p-playout">等待连接</strong><span id="levels" aria-hidden="true"></span></div>
+            <div id="script-line" tabindex="0">正在获取排播状态…</div>
+            <div class="voice-line"><a href="#sec-models" data-icon="mic" id="voice-line"></a><span id="loop-state"></span></div>
+          </div>
+        </div>
+        <div class="transport">
+          <button id="btn-resume" data-icon="play" class="primary" hidden>继续排播</button>
+          <button id="btn-loop-on" data-icon="play" class="primary">开启循环讲解</button>
+          <button id="btn-pause" data-icon="pause">暂停排播</button>
+          <button id="btn-skip" data-icon="skip">跳过当前句</button>
+          <button id="btn-loop-off" data-icon="repeat" hidden>停止循环</button>
+        </div>
+      </article>
+      <article class="panel pending">
+        <div class="panel-title"><h2 data-icon="queue">待播队列 <span id="queue-count">0</span></h2>
+          <div class="queue-actions"><a href="#sec-studio">编辑讲稿</a><a href="#sec-queue">查看全部 <span data-icon="chevron"></span></a></div></div>
+        <div id="upcoming"></div>
+      </article>
+      <article class="panel messages">
+        <div class="panel-title"><h2 data-icon="bubble">弹幕动态<a href="#sec-models" id="answer-mode">问答模式</a></h2>
+          <a href="#sec-danmaku" id="priority-link">弹幕接入 <span data-icon="chevron"></span></a></div>
+        <div class="channel-shortcut" id="channel-shortcut" hidden>
+          <span id="channel-summary"></span><button class="small" id="btn-channel-quick">接入视频号</button>
+        </div>
+        <div class="metrics">
+          <div>累计收件<strong id="message-total">—</strong></div>
+          <div>已生成回答<strong id="message-answers">—</strong></div>
+          <div>未回应<strong id="message-silent">—</strong></div>
+        </div>
+        <div class="feed-tools"><b>最近收件</b><a href="#sec-comments">全部记录 <span data-icon="chevron"></span></a></div>
+        <div id="feed" tabindex="0"></div>
+        <form id="quick-send">
+          <label for="quick-text">手动提问 · 回答会进入播报队列</label>
+          <div><input id="quick-text" maxlength="300" placeholder="输入一条商品问题…" required>
+          <button class="primary" type="submit" data-icon="send">发送</button></div>
+          <p id="quick-status" role="status" hidden></p>
+        </form>
+      </article>
     </div>
-    <div class="grid2">
-      <div>
-        <h3>舞台会话</h3>
-        <table><tbody id="stage-table"></tbody></table>
-      </div>
-      <div>
-        <h3>运行状态</h3>
-        <table><tbody id="run-table"></tbody></table>
-      </div>
-    </div>
-    <h3>当前商品卡</h3>
-    <div id="card-buttons" class="row"></div>
-    <p id="card-current" class="hint">—</p>
-    <p class="hint">演练卡只在 mock 模式有效；真实直播必须由平台回执或具名人工核验，界面不会假装已切视频号商品卡。</p>
   </section>
-
   <section id="sec-switch">
-    <h2>切品事务</h2>
+    <div id="sh" hidden>
+      <div class="sh-head">
+        <div>
+          <h2 data-icon="swap">弹幕点播 <span id="sh-state" class="badge">未启用</span></h2>
+          <p class="hint">“想看 3 号”会切换全场讲解卡。“3 号多少钱”只答价格。短讲结束后，继续原商品的讲稿。</p>
+        </div>
+        <a href="#sec-danmaku" id="sh-connection">接入视频号助手</a>
+      </div>
+      <div class="sh-overview">
+        <div><small>当前讲解</small><strong id="sh-current">等待核对</strong></div>
+        <div><small>背景画面</small><strong id="sh-output">未开启</strong></div>
+        <div><small>下一步</small><strong id="sh-next">等待点播</strong></div>
+        <button id="sh-disable" class="danger" hidden>停播并转人工</button>
+      </div>
+      <div id="sh-alert" role="status" hidden></div>
+      <div class="sh-tabs" aria-label="点播配置">
+        <button data-sh-tab="links" aria-pressed="true">链接与报价</button>
+        <button data-sh-tab="talks" aria-pressed="false">共用短讲</button>
+        <button data-sh-tab="video" aria-pressed="false">背景视频</button>
+        <button data-sh-tab="check" aria-pressed="false">本场核对</button>
+      </div>
+      <fieldset id="sh-edit" disabled>
+        <div id="sh-links">
+          <div class="sh-bar">
+            <div><h3>绑定微信小店链接</h3><p class="hint">同款可绑定多个链接。每个链接单独报价，共用短讲和背景。</p></div>
+            <button id="sh-add" data-icon="plus">添加链接</button>
+          </div>
+          <div class="sh-line sh-legend"><span>链接号</span><span>本机商品</span><span>商品资料中的报价</span><span></span></div>
+          <div id="sh-lines"></div>
+          <div class="sh-bar sh-help"><a href="#sec-studio">新建商品或导入讲稿</a><a href="#sec-catalog">维护报价与有效期</a></div>
+          <div class="sh-test">
+            <label for="sh-input">试一条弹幕</label>
+            <input id="sh-input" maxlength="300" placeholder="例如，讲讲三号链接" autocomplete="off">
+            <button id="sh-plan">无声预览</button>
+          </div>
+          <p id="sh-result" role="status" class="hint" hidden></p>
+        </div>
+        <div id="sh-talks" hidden>
+          <div class="sh-bar">
+            <div><h3>先报套餐价，再回答附问和讲卖点</h3><p class="hint">只写同款通用内容。重复点同一链接会合并，不同链接按收到顺序排队。</p></div>
+            <label class="sh-duration">最短讲解 <input type="number" id="sh-seconds" min="5" max="180" value="30"> 秒</label>
+          </div>
+          <div id="sh-scripts"></div>
+        </div>
+        <div id="sh-video" hidden>
+          <div class="sh-bar">
+            <div><h3>跟随已核对的讲解商品</h3><p class="hint">按文件名中的数字顺序静音循环。找不到可用视频时自动切换到中性底。</p></div>
+            <label class="check"><input type="checkbox" id="sh-enabled">开启背景输出</label>
+          </div>
+          <div class="sh-path">
+            <input id="sh-folder" maxlength="1024" aria-label="本机商品视频目录" placeholder="例如 D:\商品视频">
+            <button id="sh-folder-btn">选择文件夹</button>
+          </div>
+          <p class="hint">可用「示例行李箱_01.mp4」「示例行李箱_02.mp4」，也可放进「示例行李箱」同名子文件夹。横屏视频将居中裁成竖屏。</p>
+          <div class="sh-modes">
+            <label><input type="radio" name="sh-mode" value="window" checked><span><strong>伴侣抠像</strong><small>在伴侣添加窗口采集「DigiLive 商品背景」，放在数字人下方。保持窗口打开。</small></span></label>
+            <label><input type="radio" name="sh-mode" value="mix"><span><strong>工作台合成</strong><small>通过 OBS Virtual Camera 输出整幅竖屏。请在伴侣关闭该摄像头的抠像，并隐藏原背景层。</small></span></label>
+          </div>
+          <div id="sh-position" hidden>
+            <div id="sh-layout" aria-label="人物位置示意图"><span></span></div>
+            <div class="sh-sliders">
+              <label>人物大小 <output id="sh-scale-value"></output><input id="sh-scale" type="range" min="20" max="100"></label>
+              <label>左右位置 <output id="sh-x-value"></output><input id="sh-x" type="range" min="0" max="100"></label>
+              <label>上下位置 <output id="sh-y-value"></output><input id="sh-y" type="range" min="0" max="100"></label>
+            </div>
+          </div>
+          <div class="sh-bar sh-files"><strong>已保存目录中的视频</strong>
+            <div><button id="sh-show">显示背景窗口</button> <button id="sh-scan">重新匹配</button></div>
+          </div>
+          <div id="sh-clips"></div>
+        </div>
+      </fieldset>
+      <div id="sh-check" hidden>
+        <div class="sh-bar">
+          <div><h3>读取本场商品</h3><p class="hint">在已登录的内置助手展开商品列表，先手动讲解主商品，再读取并核对。</p></div>
+          <button id="sh-read" data-icon="refresh">读取助手列表</button>
+        </div>
+        <div id="sh-remedy" hidden>
+          <span></span><button id="sh-remedy-btn" type="button">开启背景输出</button>
+        </div>
+        <div id="sh-observed"></div>
+        <div id="sh-confirm">
+          <label class="check"><input type="checkbox" id="sh-verify">我已核对本场商品、链接、报价和短讲，授权软件操作这些商品的讲解按钮。</label>
+          <button id="sh-arm" class="primary" disabled>启用本场自动切卡</button>
+        </div>
+        <p class="hint">这里会操作真实的讲解卡。请在伴侣确认当前是彩排还是正式直播。助手换场、商品调序或状态不明时将停止讲解并提示人工核对。</p>
+        <details id="sh-manual">
+          <summary>人工核对实际讲解卡</summary>
+          <p class="hint">请先在平台手动切换，确认手机上显示对应商品。下方只登记核对结果，工作台会跟随这个商品播放背景。</p>
+          <div class="grid3"><label>已核对链接<select id="sh-m-link"></select></label><label>实际卡 ID<input id="sh-m-id" maxlength="100"></label><label>核对依据<input id="sh-m-note" maxlength="160" placeholder="例如手机显示的商品和规格"></label></div>
+          <div class="row"><label class="check"><input id="sh-m-verify" type="checkbox">已核对实际商品</label><button id="sh-m-ok">记录核对结果</button></div>
+        </details>
+      </div>
+      <div class="sh-actions" id="sh-actions">
+        <small id="sh-dirty" role="status"></small>
+        <button id="sh-reload">重新读取设置</button>
+        <button id="sh-save" class="primary">保存点播配置</button>
+      </div>
+    </div>
+    <div id="sh-legacy">
+    <h2 data-icon="box">当前商品卡</h2>
+    <p id="card-current" class="hint">—</p>
+    <div id="card-buttons" class="row"></div>
+    <p class="hint" id="card-note">演练卡仅在本机生效，不会切换视频号商品卡。</p>
+    <form id="verify-card" hidden>
+      <h3 id="verify-title">核对商品卡</h3>
+      <p class="hint">请在伴侣中核对观众正在看到的商品。这里仅记录核对结果，不能切换平台上的商品。</p>
+      <div class="grid3">
+        <div><label for="verify-sku">实际商品 SKU</label><select id="verify-sku" required></select></div>
+        <div><label for="verify-id">平台实际卡 ID</label><input id="verify-id" autocomplete="off" required maxlength="100"></div>
+        <div><label for="verify-note">核对依据</label><input id="verify-note" required maxlength="160" placeholder="例如在伴侣中看到的商品名称"></div>
+      </div>
+      <div class="row">
+        <button id="verify-submit" type="submit" class="primary">记录核对结果</button>
+        <button id="verify-cancel" type="button">取消</button>
+      </div>
+    </form>
+    <h3>切换商品</h3>
     <div class="row">
       <select id="switch-to"></select>
       <button id="btn-switch" class="primary">发起切品（等待核对）</button>
@@ -98,44 +253,85 @@
       <thead><tr><th>时间</th><th>方向</th><th>状态</th><th>角色</th><th>证据</th><th>操作</th></tr></thead>
       <tbody id="switch-body"></tbody>
     </table>
-    <p class="hint">“模拟回执”只用于演练；uncertain/failed 必须人工核对实际卡后对账，不能直接确认。</p>
+    <p class="hint">发起切品会停止旧商品的播报。超时或失败后，核实实际商品并完成对账才能继续。</p>
+    </div>
   </section>
 
   <section id="sec-comments">
-    <h2>弹幕与问答</h2>
-    <label>输入一条评论（等同 manual 来源）</label>
+    <h2 data-icon="bubble">弹幕与问答</h2>
+    <label for="comment-text">手动提问</label>
     <textarea id="comment-text" placeholder="例：这个电池能拆下来吗？">这个电池能拆下来吗？</textarea>
     <div class="row" style="margin-top:8px">
-      <button id="btn-send" class="primary">发送到收件箱</button>
-      <button id="btn-preview">只看判定（不播）</button>
+      <button id="btn-send" class="primary" data-icon="send">提问并排队播报</button>
+      <button id="btn-preview">预览判定</button><a href="#sec-danmaku">检查直播间接入</a>
     </div>
     <div class="row" id="quick-comments"></div>
     <pre id="result">—</pre>
-    <h3>弹幕优先（答完自动恢复讲解）</h3>
-    <div class="row">
-      <label class="check"><input id="break-in-enabled" type="checkbox"> 视频号弹幕 / 画面字幕的问题优先回答</label>
-      <label class="check"><input id="break-in-soft" type="checkbox"> 等当前这句说完再答（不掐断话术）</label>
-      <button id="btn-break-in">保存</button>
+    <h3>插播设置</h3>
+    <div class="interrupt-options">
+      <label class="check"><input id="break-in-enabled" type="checkbox"> 优先回答直播间问题，答完继续讲解</label>
+      <label class="check"><input id="break-in-soft" type="checkbox"> 等待当前讲解结束再回答</label>
+      <label class="check"><input id="break-in-ready" type="checkbox"> 回答语音备好再打断，等待期间继续讲解</label>
+      <button id="btn-break-in">保存插播设置</button>
     </div>
-    <p class="hint">开启后：识别到弹幕问题时，把回答插到讲解前面，回答结束后自动恢复循环讲解。
-      <b>勾选「等这句说完」</b>（推荐）：当前讲解句完整播完才开口，观众听不到半句被掐，
-      代价是回答要晚几秒——长连播时最多等一整个讲解句。<b>不勾选</b>：立刻打断当前句，
-      响应最快，但话术会被切在中间。两种方式回答都不会丢，多个观众同时提问按到达顺序逐条回答。
-      规则能直接回答的（商品资料里有）直接答；答不上来的交给 LLM（需在“声音与大模型”里启用 LLM，并选择“自动”模式）。
-      手动输入的评论（manual）不会插播，只有视频号弹幕和画面字幕来源会。</p>
+    <p class="hint">需要尽快回答时，取消等待并选中「回答语音备好再打断」。手动提问不会打断讲解，可在「播报队列」查看结果。</p>
     <h3>最近收件箱</h3>
     <table>
-      <thead><tr><th>时间</th><th>来源</th><th>事件 ID</th><th>内容</th><th>状态</th><th>原因 / 判定</th></tr></thead>
+      <thead><tr><th>时间</th><th>来源</th><th>事件 ID</th><th>问题与回答</th><th>状态</th><th>原因 / 判定</th></tr></thead>
       <tbody id="inbox-body"><tr><td colspan="6">暂无收件</td></tr></tbody>
     </table>
-    <p class="hint">收件箱显示去重、过期和判定结果；同一 event_id 重复提交不会重复回答。</p>
+    <p class="hint">同一事件只处理一次。提示和追问单独统计。开口耗时从本机收到问题算起，手机端另有播放延迟。</p>
   </section>
 
   <section id="sec-danmaku" class="wide">
-    <h2>视频号弹幕（本机接收器）</h2>
-    <p class="hint">控制器自带 HTTP 接收器，兼容 LiveStream / wxlivespy 的 <code>{"events":[...]}</code> 格式。
-      视频号没有公开弹幕 API，真实接入仍需一个采集器把事件 POST 到下面的回调地址；没有采集器时，
-      可先用“模拟弹幕”验证整条回答链路。</p>
+    <h2 data-icon="plug">弹幕接入与自动回答</h2>
+    <div class="reception-status">
+      <div class="channel-top">
+        <div><h3>视频号助手 <strong id="dm-state" role="status">未启动</strong></h3>
+          <p id="channel-note" class="hint">登录本场直播账号，工作台将自动接收新评论。</p></div>
+        <div class="row">
+          <button id="btn-channel-auto" class="primary">开启自动回答</button>
+          <button id="btn-dm-stop" disabled>停止本次接收</button>
+        </div>
+      </div>
+      <div class="channel-stats">
+        <div>最近数据<strong id="dm-last-packet">—</strong></div>
+        <div>收到评论<strong id="dm-received">0</strong></div>
+        <div>处理中<strong id="dm-pending">0</strong></div>
+        <div>已生成回答<strong id="dm-answered">0</strong></div>
+      </div>
+      <p id="dm-counts" class="hint"></p>
+      <p id="dm-error" class="alert" hidden></p>
+      <p id="dm-readiness" role="status"></p>
+      <div id="dm-latest" class="hint"></div>
+    </div>
+    <h3>回答范围</h3>
+    <div id="reply-options" class="reply-options" role="radiogroup" aria-label="回答范围">
+      <label><input type="radio" name="dm-scope" value="product" checked><span>只答商品问题<small>优先预设和商品资料，答不上再问模型。</small></span></label>
+      <label><input type="radio" name="dm-scope" value="simple"><span>商品和简单互动<small>还可在本机回应问好、致谢、时间等。</small></span></label>
+      <label><input type="radio" name="dm-scope" value="all"><span>也答其他问题<small>普通常识问题也会发给配置的模型。</small></span></label>
+    </div>
+    <p class="hint" id="reply-privacy"></p>
+    <label class="check"><input id="channel-startup" type="checkbox"> 下次启动工作台时自动接收并回答视频号评论</label>
+    <h3><label for="dm-presets">预设问答 <span id="dm-sku"></span></label></h3>
+    <p class="hint">每行一条，用竖线分隔不同问法。已保存的答案仅用于当前商品，切品时会自动切换。正式直播仍会检查商品资料。</p>
+    <textarea id="dm-presets" maxlength="8000" rows="4" placeholder="怎么购买|怎么买 = 点开正在讲解的商品卡就可以查看购买选项。"></textarea>
+    <div class="row reply-save">
+      <button id="btn-reply-save" class="primary">保存回答设置</button><span class="hint" id="dm-saved" role="status"></span>
+    </div>
+    <details class="channel-config">
+      <summary>模型与插播方式</summary>
+      <p id="dm-path" class="hint"></p>
+      <div class="row">
+        <button id="btn-dm-model">优先预设和商品资料</button>
+        <button id="btn-dm-ready">开启备好语音后插播</button>
+        <a href="#sec-models">模型配置与测试</a>
+        <a href="#sec-comments">插播设置与播出结果</a>
+      </div>
+    </details>
+    <details class="channel-config">
+      <summary>高级选项 · 其他程序转发</summary>
+      <p class="hint">使用内置助手时无需配置此项。若另有转发工具，先停止本次接收，再启动本机接收器并复制回调地址。两种来源不能同时启用。</p>
     <div class="grid3">
       <div><label>监听地址</label><input id="dm-host" value="127.0.0.1" placeholder="127.0.0.1"></div>
       <div><label>端口</label><input id="dm-port" type="number" value="8040" min="1" max="65535"></div>
@@ -143,43 +339,35 @@
     </div>
     <div class="row" style="margin-top:10px">
       <button id="btn-dm-start" class="primary">启动接收</button>
-      <button id="btn-dm-stop">停止</button>
       <button id="btn-dm-refresh">刷新状态</button>
     </div>
-    <p>状态：<strong id="dm-state">未启动</strong>　回调：<code id="dm-url">—</code>
+    <p>回调地址　<code id="dm-url">—</code>
       <button id="btn-dm-copy" class="small">复制</button></p>
-    <p id="dm-counts" class="hint">收到 0 · 回答 0 · 忽略 0 · 重复 0 · 错误 0</p>
-    <p id="dm-error" class="alert" style="display:none"></p>
+    <p class="hint">支持 /forward 或 /wxlive。请仅使用可信任的本机程序。</p>
+    </details>
 
-    <h3>模拟一条弹幕（不经过外部采集器，直接验收）</h3>
+    <h3>试答一条弹幕</h3>
+    <p id="dm-test-note" class="hint"></p>
     <div class="grid3">
       <div><label>昵称</label><input id="dm-nickname" value="模拟观众"></div>
-      <div style="grid-column:span 2"><label>弹幕内容</label><input id="dm-text" placeholder="例：这个电池能带上飞机吗？"></div>
+      <div class="double"><label>弹幕内容</label><input id="dm-text" placeholder="例：这个电池能带上飞机吗？"></div>
     </div>
-    <button id="btn-dm-test" style="margin-top:10px">发送模拟弹幕</button>
-    <pre id="dm-result">—</pre>
+    <div class="row trial-actions">
+      <button id="btn-dm-trial" class="primary">无声试答</button>
+      <button id="btn-dm-test">发送模拟弹幕并播报</button>
+    </div>
+    <pre id="dm-result" role="status" aria-live="polite">填写虚构问题，可先看回复和耗时。</pre>
 
-    <h3>最近事件</h3>
+    <h3>本次接收记录</h3>
     <table>
       <thead><tr><th>时间</th><th>类型</th><th>昵称</th><th>内容</th><th>处理结果</th><th>回答/原因</th></tr></thead>
       <tbody id="dm-recent"><tr><td colspan="6">暂无事件</td></tr></tbody>
     </table>
 
-    <details style="margin-top:12px">
-      <summary>如何接入 wxlivespy（点击展开）</summary>
-      <ol>
-        <li>先点上面的“启动接收”，得到回调地址，例如 <code>http://127.0.0.1:8040/wxlive</code>。</li>
-        <li>在本机运行 wxlivespy（或兼容采集器），把上报地址设为该 URL；`/forward` 也兼容。</li>
-        <li>事件格式：<code>{"events":[{"seq":"1","decoded_type":"comment","nickname":"观众","content":"能上飞机吗？"}]}</code>；
-          也支持单条对象。seq 用于去重，comment/danmaku 会进入问答，enter/gift 只记录。</li>
-        <li>启动后保持本页打开即可看到最近事件；问答结果会进入“最近收件箱”和播报队列。</li>
-      </ol>
-      <p class="hint">注意：wxlivespy 属于第三方采集工具，需自行确认视频号平台规则与账号合规；本控制器不内置微信登录或抓包。</p>
-    </details>
   </section>
 
   <section id="sec-catalog" class="wide">
-    <h2>商品资料（当前资料版本：<span id="catalog-version">—</span>）</h2>
+    <h2>商品资料 <span class="version-label">版本 <span id="catalog-version">—</span></span></h2>
     <div class="row">
       <label class="inline">SKU</label>
       <select id="fact-sku"></select>
@@ -205,39 +393,140 @@
   </section>
 
   <section id="sec-studio" class="wide">
-    <h2>商品与脚本</h2>
-    <div class="grid2">
+    <div id="imp-panel" class="script-import">
+      <div class="imp-head">
+        <div class="imp-emblem" data-icon="spark"></div>
+        <div class="imp-heading">
+          <h2>整篇话术导入</h2>
+          <p id="imp-summary" class="hint">粘贴原文或选择文本文件，自动分段、新建商品，也可以更新已有讲稿。</p>
+        </div>
+        <button id="btn-script-import" class="primary" aria-controls="imp-content" aria-expanded="false">AI 导入话术</button>
+      </div>
+      <div id="imp-content" hidden>
+        <div class="imp-controls">
+          <label>导入到<select id="imp-target"><option value="">新建商品和讲稿</option></select></label>
+          <label id="imp-name-wrap">商品名称<input id="imp-name" maxlength="80" placeholder="可留空，由 AI 从原文识别"></label>
+          <label id="imp-mode-wrap" hidden>原有讲稿<select id="imp-mode"><option value="append">追加到末尾</option><option value="replace">替换全部段落</option></select></label>
+          <label id="imp-sku-wrap">商品编号<input id="imp-sku" maxlength="24" placeholder="留空自动生成" spellcheck="false"></label>
+        </div>
+        <p id="imp-target-note" class="hint" hidden></p>
+        <details id="imp-prior" hidden>
+          <summary>核对已有讲稿</summary>
+          <textarea id="imp-prior-text" aria-label="已有讲稿" rows="5" readonly></textarea>
+        </details>
+        <div id="imp-panes">
+          <div>
+            <div class="imp-line">
+              <label for="imp-source">话术原文 <small id="imp-count">0 字</small></label>
+              <input type="file" id="imp-file" accept=".txt,.md,text/plain,text/markdown" hidden>
+              <button id="imp-browse" data-icon="tray">选择文件</button>
+              <button id="imp-clear" class="imp-link">清空</button>
+            </div>
+            <textarea id="imp-source" rows="8" spellcheck="false" placeholder="在这里粘贴整篇话术，或拖入一个 TXT / MD 文件。&#10;可一次导入 6 万字，保留原稿顺序和重复段落。"></textarea>
+          </div>
+          <div id="imp-output" hidden>
+            <div class="imp-line">
+              <label for="imp-body">循环讲稿 <small id="imp-stats"></small></label>
+              <button id="imp-edit" class="imp-link">返回原文</button>
+            </div>
+            <textarea id="imp-body" rows="8" spellcheck="false" aria-describedby="imp-compare"></textarea>
+          </div>
+        </div>
+        <div id="imp-entry" class="imp-actions">
+          <div class="imp-notice"><strong id="imp-model">正在读取已保存的模型</strong>
+            <p class="hint" id="imp-privacy"></p>
+            <a href="#sec-models" id="imp-config" hidden>前往声音与大模型</a>
+          </div>
+          <div class="imp-buttons">
+            <button id="imp-local">仅本地分段</button>
+            <button id="imp-ai" class="primary" data-icon="spark">AI 整理全文</button>
+          </div>
+        </div>
+        <div class="imp-actions" id="imp-working" hidden>
+          <div class="imp-progress"><strong id="imp-state" role="status">正在分段</strong>
+            <progress id="imp-progress"></progress>
+            <span class="hint">可以继续使用工作台。取消后将丢弃本次结果，已经发出的请求无法撤回。</span>
+          </div>
+          <button id="imp-cancel">取消整理</button>
+        </div>
+        <div id="imp-review" hidden>
+          <div class="imp-line imp-proof"><strong id="imp-compare"></strong><span class="hint">循环讲稿可编辑，每行一段。</span></div>
+          <label class="check" id="imp-edited-wrap" hidden><input type="checkbox" id="imp-edited">已核对修改，使用编辑后的文字</label>
+          <div class="imp-verify">
+            <label class="check"><input type="checkbox" id="imp-approved"><span id="imp-approval-label">已核对全部参数、价格和售后，启用商品并作为正式稿</span></label>
+            <label id="imp-date-wrap" hidden>核对有效至（含当天）<input id="imp-until" type="date"></label>
+          </div>
+          <details id="imp-fact-box" hidden>
+            <summary id="imp-fact-summary">可选商品资料</summary>
+            <p class="hint">核对原文后勾选需要一起保存的资料。价格和售后按有效期管理，只用于已核对的正式稿。</p>
+            <div class="imp-options">
+              <label class="check"><input type="checkbox" id="imp-all">全选可用资料</label>
+              <label class="check"><input type="checkbox" id="imp-qa">同时保存勾选资料的预设问答</label>
+            </div>
+            <div id="imp-facts"></div>
+          </details>
+          <p class="hint" id="imp-skipped" hidden></p>
+          <label class="check" id="imp-replace-wrap" hidden><input type="checkbox" id="imp-replace">确认替换已有讲稿，保留替换前的备份</label>
+          <div class="imp-actions">
+            <div class="imp-notice"><strong id="imp-save-summary"></strong><p class="hint" id="imp-save-hint"></p></div>
+            <button id="imp-save" class="primary">一键新建并导入</button>
+          </div>
+        </div>
+        <div id="imp-error" role="alert" hidden></div>
+        <button id="imp-recheck" hidden>重新读取目录并核对</button>
+      </div>
+    </div>
+    <div id="imp-complete" class="imp-success" role="status" hidden>
+      <span id="imp-success-text"></span><a href="#sec-switch">前往商品切换</a><button class="icon-only" id="imp-dismiss" data-icon="x" aria-label="关闭导入提示"></button>
+    </div>
+    <div class="grid2 content-editors">
       <div>
         <h3>商品列表</h3>
         <table>
-          <thead><tr><th>SKU</th><th>名称</th><th>状态</th><th>别名</th><th>资料</th></tr></thead>
+          <thead><tr><th>SKU</th><th>名称</th><th>状态</th><th>别名</th><th>资料</th><th>操作</th></tr></thead>
           <tbody id="products-body"></tbody>
         </table>
-        <h3>新增 / 更新商品</h3>
+        <h3>商品信息</h3>
         <div class="grid2">
           <div><label>SKU</label><input id="product-sku" placeholder="例：A13"></div>
           <div><label>名称</label><input id="product-name" placeholder="例：电动骑行行李箱 新款"></div>
           <div><label>别名（逗号分隔）</label><input id="product-aliases" placeholder="例：A13,新款箱子"></div>
-          <div><label>状态</label><select id="product-status"><option value="draft">draft（草稿）</option><option value="active">active（启用）</option></select></div>
+          <div><label>状态</label><select id="product-status"><option value="draft">草稿</option><option value="active">启用</option></select></div>
         </div>
-        <button id="btn-product" class="primary" style="margin-top:10px">保存商品主档</button>
-        <p class="hint">新增商品只是主档，资料仍要逐条在“商品资料”里按出处发布；没有资料的 SKU 不会回答参数问题。</p>
+        <button id="btn-product" class="primary" style="margin-top:10px">保存商品</button> <button id="clear-product">清空表单</button>
+        <p class="hint">保存后请到<a href="#sec-catalog">商品资料</a>补充参数与出处，数字人才能回答相关问题。</p>
       </div>
       <div>
-        <h3>循环讲解脚本</h3>
+        <h3>循环讲稿</h3>
         <div class="row">
           <select id="script-sku"></select>
-          <button id="btn-script-load">载入脚本</button>
+          <button id="btn-script-load">重新载入原稿</button>
         </div>
+        <details id="imp-archive" hidden>
+          <summary>查看上次导入原文和备份</summary>
+          <div class="imp-line"><select id="imp-archive-which" aria-label="备份内容">
+            <option value="source">导入原文</option><option value="previous">导入前的讲稿</option>
+          </select><button id="imp-recover">恢复到草稿</button></div>
+          <textarea id="imp-archive-text" aria-label="导入备份" readonly rows="6"></textarea>
+          <p id="imp-archive-note" class="hint"></p>
+        </details>
+        <p id="script-draft-note" class="draft-note" hidden></p>
         <div id="script-editor"></div>
-        <button id="btn-script-save" class="primary" style="margin-top:10px">保存该 SKU 的脚本</button>
-        <p class="hint">每段一段话，按从上到下的顺序循环；保存后立即生效，正在播的句子说完后切换。弹幕回答会插在句尾。</p>
+        <button id="btn-script-add">添加一段</button>
+        <p id="script-review-status" class="hint"></p>
+        <label class="check"><input id="script-approved" type="checkbox"> 已核对本稿全部参数、价格与服务承诺，可用于正式直播</label>
+        <div id="script-review-dates" hidden>
+          <label for="script-until">核对有效至（含当天）</label>
+          <input id="script-until" type="date">
+        </div>
+        <button id="btn-script-save" class="primary" style="margin-top:10px">保存当前讲稿</button>
+        <p class="hint">演练时可直接保存。正式模式只循环播出已核对且有效的讲稿。修改主档、资料或稿件后请重新核对。已交给引擎的语音需要用跳过或急停停止。</p>
       </div>
     </div>
   </section>
 
   <section id="sec-queue">
-    <h2>播报队列</h2>
+    <h2 data-icon="queue">播报队列</h2>
     <div class="row"><button id="btn-clear-queue" class="danger">取消全部待播句</button></div>
     <table>
       <thead><tr><th>类型</th><th>SKU</th><th>文本</th><th>状态</th><th>失败原因</th></tr></thead>
@@ -247,7 +536,7 @@
   </section>
 
   <section id="sec-utter">
-    <h2>最近播报</h2>
+    <h2 data-icon="history">最近播报</h2>
     <table>
       <thead><tr><th>时间</th><th>类型</th><th>文本</th><th>结果</th></tr></thead>
       <tbody id="utt-body"></tbody>
@@ -255,7 +544,7 @@
   </section>
 
   <section id="sec-audit">
-    <h2>操作记录</h2>
+    <h2 data-icon="history">操作记录</h2>
     <table>
       <thead><tr><th>时间</th><th>动作</th><th>角色</th><th>详情</th></tr></thead>
       <tbody id="audit-body"></tbody>
@@ -263,8 +552,8 @@
   </section>
 
   <section id="sec-avatar" class="wide">
-    <h2>数字人形象</h2>
-    <p class="hint">形象由 LiveTalking 的 <code>data/avatars/</code> 目录提供。选择后需要“重启引擎应用形象”，再重新打开舞台。生成任务在引擎里跑，完成后刷新列表即可看到。</p>
+    <h2 data-icon="user">数字人形象</h2>
+    <p class="hint">形象由 LiveTalking 的 <code>data/avatars/</code> 目录提供。选择后需要“重启引擎应用形象”，等待虚拟摄像头恢复或重新打开 WebRTC 舞台。生成任务在引擎里跑，完成后刷新列表即可看到。</p>
     <div class="row">
       <button id="btn-avatar-refresh">刷新形象列表</button>
       <button id="btn-engine-restart" class="danger">重启引擎应用形象</button>
@@ -311,10 +600,10 @@
   </section>
 
   <section id="sec-models" class="wide">
-    <h2>声音与大模型</h2>
-    <p class="hint">实时讲解默认用引擎内置 Edge 音色；LLM 用于弹幕问答；TTS 大模型用于把回答合成为更自然的声音。API Key 只保存在本机 SQLite，页面只显示“已保存”。</p>
+    <p class="hint settings-summary">选择播报音色、弹幕问答模型和语音合成服务。接口地址与密钥需要手动保存，测试使用已保存的配置。</p>
 
-    <h3>1. 实时音色（引擎 Edge TTS）</h3>
+    <div class="settings-block">
+    <h2 data-icon="mic">讲解音色</h2>
     <div class="grid2">
       <label>音色
         <select id="voice-select"></select>
@@ -327,19 +616,21 @@
       </label>
       <div class="row">
         <button id="btn-voice-select" class="primary">应用音色</button>
-        <button id="btn-voice-preview">试听（舞台在线时）</button>
+        <button id="btn-voice-preview">试听并暂停排播</button>
       </div>
     </div>
     <p id="voice-msg" class="hint"></p>
 
-    <h3>2. LLM 大模型（弹幕问答）</h3>
+    </div>
+    <div class="settings-block" id="answer-config">
+    <h2 data-icon="bubble">弹幕问答模型</h2>
     <div class="grid2">
-      <label class="check"><input id="llm-enabled" type="checkbox"> 启用 LLM</label>
+      <label class="check"><input id="llm-enabled" type="checkbox"> 启用大模型问答</label>
       <label>接入模式
         <select id="llm-mode">
-          <option value="assist">辅助：仅规则转人工时用</option>
-          <option value="auto">自动：规则能答直接答，答不上来（转人工/追问）用 LLM（弹幕优先推荐）</option>
-          <option value="primary">主答：所有可答问题优先用 LLM</option>
+          <option value="assist">模型辅助 · 仅转人工时调用</option>
+          <option value="auto">规则优先 · 需要追问或转人工时调用</option>
+          <option value="primary">大模型主答 · 可回答的问题优先调用</option>
         </select>
       </label>
       <label>Base URL（OpenAI 兼容）
@@ -351,20 +642,22 @@
       <label>API Key
         <input id="llm-key" type="password" placeholder="留空表示不修改；已保存时显示为 ***">
       </label>
-      <label>temperature（0–1）
+      <label>回复随机性（0–1）
         <input id="llm-temp" type="number" step="0.1" min="0" max="1" value="0.4">
       </label>
       <label class="wide">系统提示词（可选，留空用内置直播口播规则）
         <textarea id="llm-prompt" rows="4" placeholder="留空使用默认：只依据商品资料、80 字内、不编造价格库存……"></textarea>
       </label>
       <div class="row">
-        <button id="btn-llm-save" class="primary">保存 LLM 配置</button>
+        <button id="btn-llm-save" class="primary">保存问答配置</button>
         <button id="btn-llm-test">测试连接</button>
         <span id="llm-msg" class="hint"></span>
       </div>
     </div>
 
-    <h3>3. TTS 声音大模型</h3>
+    </div>
+    <div class="settings-block">
+    <h2 data-icon="wave">外部语音合成</h2>
     <div class="grid2">
       <label class="check"><input id="tts-enabled" type="checkbox"> 启用外部 TTS</label>
       <label>Base URL（OpenAI 兼容）
@@ -383,16 +676,32 @@
         <input id="tts-key" type="password" placeholder="留空表示不修改；已保存时显示为 ***">
       </label>
       <div class="row">
-        <button id="btn-tts-save" class="primary">保存 TTS 配置</button>
+        <button id="btn-tts-save" class="primary">保存合成配置</button>
         <button id="btn-tts-test">测试合成</button>
         <span id="tts-msg" class="hint"></span>
       </div>
     </div>
-    <p class="hint">不启用外部 TTS 时，回答仍由引擎 Edge 实时合成；启用后只有弹幕回答/试听走外部 TTS，失败会自动回退 Edge，不会中断直播。</p>
+    <p class="hint">弹幕回答优先调用 Edge 在线语音。失败后依次尝试已启用的外部 TTS、本机中文音色和引擎合成。试听优先使用已启用的外部 TTS。</p>
+    </div>
   </section>
 
   <section id="sec-system" class="wide">
-    <h2>系统与功能清单</h2>
+    <div class="desktop-settings" id="desktop-settings" hidden>
+      <div><h2 data-icon="tray">桌面工作台</h2><p class="hint">最小化会隐藏到托盘。双击托盘图标或再次启动即可恢复。选择直接全部退出后，关闭窗口会立即结束当前讲解和接收。</p></div>
+      <label>关闭窗口时<select id="close-behavior"><option value="0">每次询问</option><option value="1">隐藏到托盘</option><option value="2">直接全部退出（停止播报）</option></select></label>
+    </div>
+    <h2 data-icon="camera">画面输出</h2>
+    <p id="output-note"></p>
+    <div class="row" id="stage-tools">
+      <button id="btn-open-stage" class="primary">打开 WebRTC 舞台</button>
+      <button id="btn-copy-stage">复制舞台链接</button>
+      <button id="btn-release-stage" class="danger">强制释放舞台</button>
+      <input id="stage-link" readonly placeholder="生成的舞台链接会显示在此处" aria-label="舞台链接">
+    </div>
+    <div class="grid2">
+      <div><h3>舞台会话</h3><table><tbody id="stage-table"></tbody></table></div>
+      <div><h3>排播状态</h3><table><tbody id="run-table"></tbody></table></div>
+    </div>
     <div class="grid2">
       <div>
         <h3>运行环境</h3>
@@ -401,91 +710,63 @@
       <div>
         <h3>接口与能力</h3>
         <table><tbody id="caps-table"></tbody></table>
-        <h3>页面功能对照</h3>
-        <ul class="feature-list">
-          <li><b>直播总控</b>：打开/复制舞台链接、强制释放旧会话、暂停/继续、循环讲解、跳过、急停。</li>
-          <li><b>切品事务</b>：发起切品、模拟回执、标记失败、人工对账，并显示历史事务。</li>
-          <li><b>弹幕与问答</b>：发送 manual 评论、只看判定不播、快捷问题。</li>
-          <li><b>商品资料</b>：按 SKU 查看全部已发布事实，新增/修改并生成新版本。</li>
-          <li><b>商品与脚本</b>：查看/新增商品主档，逐段编辑循环讲解稿；保存后立即重载。</li>
-          <li><b>最近收件箱</b>：查看每条评论的去重、过期、判定与静默原因。</li>
-          <li><b>播报队列 / 最近播报 / 操作记录</b>：核对每一句是否入队、为何被取消、何时播完。</li>
-          <li><b>数字人形象</b>：查看已有形象与缩略图、上传视频生成新形象、选择并重启引擎应用。</li>
-          <li><b>声音与大模型</b>：换实时音色并试听；配置/测试 LLM 与外部 TTS，Key 不回显。</li>
-          <li><b>登录与令牌</b>：操作口令登录；舞台使用一次性 ticket + 租约，不在页面源码里放口令。</li>
-        </ul>
       </div>
     </div>
-    <p class="hint">所有功能都直接显示在本页；没有折叠菜单或隐藏入口。需要接口细节时看 <code>README.md</code>。</p>
+    <button id="mobile-logout">退出登录</button>
   </section>
 </main>
+</div>
+</div>
+<div id="toast" role="status" hidden></div>
 
 <div id="help-modal" class="modal" hidden>
-  <div class="modal-card">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="help-title">
     <div class="row between">
-      <h2>使用说明</h2>
+      <h2 id="help-title">使用说明</h2>
       <button id="btn-help-close">关闭</button>
     </div>
-    <h3>一、每天开机顺序</h3>
+    <h3>整篇导入话术</h3>
+    <p>在「商品与脚本」点「AI 导入话术」，粘贴内容或选择 TXT、MD 文件。「AI 整理全文」会把本次原文和填写的名称发给界面上显示的模型接口。也可以选「仅本地分段」。核对预览后新建、追加或替换。新商品可同时勾选原文中的商品资料和预设问答。要使用正式稿，请勾选核对并填写有效期。</p>
+    <h3>开始讲解</h3>
     <ol>
-      <li>双击桌面“DigiLive 直播控制台”。脚本会检查 8010 引擎和 8030 控制器，缺哪个就启动哪个。</li>
-      <li>浏览器打开控制台后，输入 <code>data/operator-password.txt</code> 里的口令登录。</li>
-      <li>点“打开舞台（给 OBS）”。舞台页先自动连接，再点“开始”解锁声音。OBS 用窗口采集抓这个舞台窗口。</li>
-      <li>选商品卡（A09/A11/A12），点“开启循环讲解”开始播；需要插评论时在“弹幕与问答”发送。</li>
+      <li>在「输出与系统」查看引擎连接和画面输出。虚拟摄像头模式下，在直播伴侣选择 OBS Virtual Camera，音频源单独设置。WebRTC 模式下，打开舞台并点击开始，再用 OBS 采集窗口。</li>
+      <li>在「商品切换」核对商品卡，并在「商品与脚本」确认该商品有话术。演练卡仅在本机生效。</li>
+      <li>回到「直播总控」，解除暂停或安全保持后开启循环讲解。形象预览为静态图，实际画面请在输出端检查。控制台不会自动开播。</li>
     </ol>
-    <h3>二、换数字人形象</h3>
-    <ol>
-      <li>现有形象在“数字人形象”区列出，点“选择”后，点“重启引擎应用形象”。</li>
-      <li>重启后舞台会断开，重新点“打开舞台（给 OBS）”即可；不要同时开两个舞台窗口。</li>
-      <li>生成新形象：上传正脸、光线稳定、说话 5–60 秒的视频，填形象 ID（如 <code>wav2lip256_host2</code>），提交后在“引擎生成任务”看进度。</li>
-      <li>生成完成后刷新列表，选择新形象并重启引擎。生成耗时取决于视频长度和显卡，期间可以继续用旧形象。</li>
-    </ol>
-    <h3>三、换声音</h3>
-    <ol>
-      <li>“实时音色”选晓晓/晓伊/云希等，点“应用音色”。下一句起生效，正在说的那句不变。</li>
-      <li>“试听”会暂停排播并向舞台说一句；试完点“继续 / 解除保持”恢复。</li>
-      <li>Edge 音色需要联网；语速/音量由引擎控制，当前版本不提供语速滑块。</li>
-      <li>若启用外部 TTS，弹幕回答会优先用外部 TTS 的声音；讲解循环仍用引擎 Edge。</li>
-    </ol>
-    <h3>四、LLM 接入</h3>
-    <ol>
-      <li>填 Base URL（如 <code>https://api.example.com/v1</code>）、模型名和 API Key，先点“测试连接”。</li>
-      <li>“辅助”模式：规则能答的仍用规则，只有转人工/答不上来时让 LLM 依据商品资料组织回答；基线题不会变。</li>
-      <li>“自动”模式：规则能直接回答的（资料里有）直接答；答不上来的（转人工/需要追问）交给 LLM 依据商品资料回答，LLM 失败再回退规则。配合“弹幕优先”使用最接近“能答的直接答、不能答的问大模型”。</li>
-      <li>“主答”模式：可答问题优先让 LLM 回答，失败自动回退规则并在收件箱标注原因。</li>
-      <li>LLM 只看当前商品资料；价格、库存、优惠仍引导到购物车/商品页，不编造。</li>
-    </ol>
-    <h3>五、TTS 声音大模型</h3>
-    <ol>
-      <li>填 OpenAI 兼容的 <code>/audio/speech</code> 服务地址、模型、音色，保存后点“测试合成”。</li>
-      <li>合成结果会转成 16k 单声道 WAV 再交给数字人；转换依赖本机 ffmpeg。</li>
-      <li>外部 TTS 失败会自动回退引擎 Edge，不会让直播停住；日志在控制器的“操作记录”和 <code>logs-controller.err</code>。</li>
-    </ol>
-    <h3>六、视频号弹幕接入</h3>
-    <ol>
-      <li>到“视频号弹幕”区，确认监听地址/端口（默认 <code>127.0.0.1:8040</code>），点“启动接收”。</li>
-      <li>把页面显示的回调地址（<code>/wxlive</code> 或 <code>/forward</code>）填到 wxlivespy 等采集器的上报地址。</li>
-      <li>采集器把 <code>{"events":[...]}</code> POST 过来，comment 类型会走与手动评论相同的规则/LLM/排队链路。</li>
-      <li>没有采集器时，用“发送模拟弹幕”验收：能看到判定、回答和排队结果；真实视频号弹幕需要采集器，控制器不内置微信登录。</li>
-      <li>接收器只在用户手动启动后运行；停止后端口释放。第三方采集工具请自行确认平台规则与账号合规。</li>
-    </ol>
-    <h3>七、弹幕优先回答（打断讲解）</h3>
-    <ol>
-      <li>在“弹幕与问答”底部勾选“视频号弹幕 / 画面字幕的问题优先回答”并保存（默认开启）。</li>
-      <li>开启循环讲解后，一旦收到视频号弹幕或画面字幕识别到的问题：正在播的讲解被打断 → 回答该问题 → 自动恢复循环讲解。多条问题按顺序回答完再恢复。</li>
-      <li>回答顺序：规则资料里有 → 直接答；没有 → LLM（“自动”模式）；LLM 也没开/失败 → 按规则结果（转人工话术）。</li>
-      <li>画面字幕识别在“视频号字幕识别”区框选评论区域并启动；真实视频号弹幕需要采集器上报到“视频号弹幕”接收器。两者都不是本地模拟。</li>
-      <li>急停、安全保持、切品期间不会回答弹幕；手动输入的评论不会打断讲解。</li>
-    </ol>
-    <h3>八、常见问题</h3>
-    <ul>
-      <li>“已有活动舞台会话”：先关旧舞台窗口，等约 45 秒，或点“强制释放舞台会话”。</li>
-      <li>舞台黑屏/无声：确认已点“开始”；浏览器地址栏允许声音；OBS 抓的是舞台窗口而不是控制台。</li>
-      <li>换形象后没变化：确认点了“重启引擎应用形象”，并重新打开舞台；引擎只在启动时加载形象。</li>
-      <li>接口测试失败：先看 Base URL 是否带 <code>/v1</code>、模型名是否存在、Key 是否有权限；本机服务要先启动。</li>
-    </ul>
+    <h3>托盘和自动保存</h3>
+    <p>桌面版点「托盘」后，排播和接收继续运行。双击托盘图标恢复，右键可修改关闭偏好或全部退出。退出只关闭 DigiLive，若在推流，请先在直播伴侣结束直播。</p>
+    <p>讲稿、商品、资料和部分模型表单在输入时保存到本机草稿。发布、审核、应用音色或更改接口仍需明确保存。口令、密钥、接口地址和评论不写入草稿。</p>
+    <h3>接收弹幕</h3>
+    <p>在「弹幕接入」开启自动回答，首次或登录过期时请本人扫码。用直播账号进入本场直播管理，显示消息已接通后可隐藏助手。只有进入接入记录的新评论才计入接收数。停止接收不会停止已播出的声音，需立即停声时用总控急停。「无声试答」可验证模型且不会发声。「发送模拟弹幕并播报」会触发本机播报，单独检查规则可用「预览判定」。</p>
+    <h3>微信小店点播和商品背景</h3>
+    <p>打开「商品切换」。核对每个链接的商品与报价，在「共用短讲」编辑不带价格的卖点。选择放有「商品名_01.mp4」等文件的目录，确认背景模式并保存。伴侣抠像模式下记得把「DigiLive 商品背景」窗口放到数字人下方，保持这个窗口打开。</p>
+    <p>先在伴侣确认彩排，在内置助手展开商品列表并手动讲解主商品。在「本场核对」读取列表，逐行核对后授权。只有明确点播才会操作助手里的真实讲解卡。用手机检查卡、报价、声音和回切。「无声预览」不会点击也不会播音。切换有误请点「急停」，人工核对后再重新启用。</p>
+    <h3>调整形象与声音</h3>
+    <p>更换形象后需要重启引擎。请在停播时操作。音色从下一句起生效。试听会暂停排播，试听后回到总控继续。模型连接测试使用已保存的配置。</p>
+    <h3>没有声音时</h3>
+    <p>先检查引擎和输出是否在线，核对商品卡、暂停和循环状态。急停会清空待播队列，解除后需要重新开启循环。若引擎显示正在发声但观众听不见，请检查声卡和直播伴侣的音频源。</p>
+    <p>「播报队列」可以核对每句话的结果，「操作记录」可查看暂停与异常的原因。</p>
   </div>
 </div>
+<dialog id="close-dialog" aria-labelledby="close-heading" class="workspace-dialog">
+  <div class="dialog-title"><h2 id="close-heading">关闭工作台</h2><button class="icon-only" data-dismiss data-icon="x" aria-label="取消关闭"></button></div>
+  <p id="close-info"></p>
+  <div id="close-choices">
+    <button id="close-hide" class="choice" data-icon="tray"><span>隐藏到托盘<small>保留画面，讲解和问答继续运行</small></span></button>
+    <button id="close-all" class="choice" data-icon="power"><span>全部退出<small>停止本次排播，关闭数字人引擎与控制器</small></span></button>
+    <label class="check"><input id="close-remember" type="checkbox">记住选择，可在托盘菜单或「输出与系统」修改</label>
+  </div>
+  <div class="dialog-actions" id="close-confirm" hidden><button data-dismiss>返回工作台</button><button id="exit-anyway" class="danger">确认全部退出</button></div>
+</dialog>
+<dialog id="draft-dialog" class="workspace-dialog" aria-labelledby="draft-heading">
+  <div class="dialog-title"><h2 id="draft-heading" data-icon="cloud">本机草稿</h2><button class="icon-only" data-dismiss data-icon="x" aria-label="关闭草稿"></button></div>
+  <p>输入时自动保存，重新打开会恢复。草稿不会直接用于播报。密钥、接口地址、口令和评论不保存到草稿。</p>
+  <div id="draft-list"></div>
+</dialog>
+<script src="/static/dashboard.js"></script>
+<script src="/static/workspace.js"></script>
+<script src="/static/importer.js"></script>
+<script src="/static/showcase.js"></script>
 <script src="/static/control.js"></script>
 </body>
 </html>

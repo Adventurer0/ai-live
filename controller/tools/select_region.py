@@ -1,12 +1,22 @@
 """全屏框选识别区域；输出 {"region":[x,y,w,h]} 到 stdout，Esc 取消返回 2。"""
+import ctypes
 import json
 import sys
 import tkinter as tk
 
 
 def main():
+    if sys.platform == "win32":
+        user32 = ctypes.windll.user32
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            user32.SetProcessDpiAwarenessContext(-4)
     root = tk.Tk()
-    root.attributes("-fullscreen", True)
+    if sys.platform == "win32":
+        x, y, w, h = (user32.GetSystemMetrics(i) for i in (76, 77, 78, 79))
+        root.overrideredirect(True)
+        root.geometry(f"{w}x{h}+{x}+{y}")
+    else:
+        root.attributes("-fullscreen", True)
     root.attributes("-topmost", True)
     root.attributes("-alpha", 0.25)
     root.configure(bg="black")
@@ -46,6 +56,7 @@ def main():
     root.bind("<B1-Motion>", move)
     root.bind("<ButtonRelease-1>", up)
     root.bind("<Escape>", cancel)
+    root.after(100, root.focus_force)
     root.mainloop()
 
 

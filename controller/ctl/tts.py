@@ -2,6 +2,7 @@
 
 只依赖标准库；格式转换用本机 ffmpeg（自动探测几个常见位置）。
 """
+import base64
 import io
 import json
 import os
@@ -15,8 +16,6 @@ import wave
 from pathlib import Path
 
 FFMPEG_CANDIDATES = [
-    r"D:\迅雷下载\RVC1006Nvidia\RVC1006Nvidia\ffmpeg.exe",
-    r"D:\ware\ffmpeg\bin\ffmpeg.exe",
     r"C:\ffmpeg\bin\ffmpeg.exe",
 ]
 
@@ -35,7 +34,9 @@ def endpoint(base):
 
 
 def ffmpeg():
-    for p in FFMPEG_CANDIDATES:
+    # 与 Edge 语音保持相同优先级，安装版不依赖开发电脑的目录或系统 PATH。
+    bundled = Path(__file__).resolve().parent.parent / "tools" / "ffmpeg.exe"
+    for p in (os.environ.get("DIGILIVE_FFMPEG", ""), str(bundled), *FFMPEG_CANDIDATES):
         if Path(p).is_file():
             return p
     found = shutil.which("ffmpeg")
@@ -52,7 +53,7 @@ def _wav_info(data):
         return None
 
 
-def normalize_wav(data):
+def normalize_wav(data, timeout=60):
     info = _wav_info(data)
     if info == (1, 16000, 2):
         return data
@@ -62,12 +63,40 @@ def normalize_wav(data):
         src = Path(td) / "in.audio"
         dst = Path(td) / "out.wav"
         src.write_bytes(data)
-        cmd = [ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
+        cmd = [ffmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
                "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", str(dst)]
-        p = subprocess.run(cmd, capture_output=True, timeout=60)
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if p.returncode != 0 or not dst.exists():
             raise TTSError("ffmpeg 转换失败：" + (p.stderr.decode("utf-8", "replace")[-200:]))
         return dst.read_bytes()
+
+
+def local_fallback(text):
+    """网络超时时从已安装的中文 Windows 音色获取 WAV，绝不直接播放到声卡。"""
+    if os.name != "nt" or not text.strip() or len(text) > 500:
+        return None
+    script = Path(__file__).resolve().parents[1] / "tools" / "offline_voice.ps1"
+    if not script.is_file():
+        return None
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    try:
+        p = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", str(script)],
+                           input=base64.b64encode(text.encode("utf-8")) + b"\n",
+                           capture_output=True, timeout=4, creationflags=subprocess.CREATE_NO_WINDOW)
+        data = p.stdout
+        if p.returncode or _wav_info(data) != (1, 16000, 2):
+            return None
+        with wave.open(io.BytesIO(data), "rb") as stream:
+            length = stream.getnframes() / stream.getframerate()
+            if length < .1 or length > 120:
+                return None
+            frames = stream.readframes(stream.getnframes())
+            if len(frames) != 2 * stream.getnframes() or not any(frames):
+                return None
+        return data, length
+    except (OSError, subprocess.TimeoutExpired, TTSError, wave.Error, ValueError):
+        return None
 
 
 def synthesize(cfg, text, timeout=60):
@@ -102,7 +131,7 @@ def synthesize(cfg, text, timeout=60):
         raise TTSError("TTS 返回空音频")
     if ctype and "json" in ctype:
         raise TTSError("TTS 返回 JSON 而非音频：" + data.decode("utf-8", "replace")[:200])
-    wav = normalize_wav(data)
+    wav = normalize_wav(data, timeout=timeout)
     return {"wav": wav, "bytes": len(wav), "latency_ms": int((time.time() - started) * 1000),
             "content_type": ctype}
 

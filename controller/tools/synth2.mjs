@@ -1,11 +1,22 @@
 // Edge TTS v2 (token via bundled python gec.py) -> 16 kHz mono 16-bit PCM WAV.
 import { randomUUID, randomBytes } from 'node:crypto';
-import { writeFileSync, readFileSync, mkdirSync, unlinkSync } from 'node:fs';
+import { writeFileSync, readFileSync, mkdirSync, unlinkSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 
-// Python 解释器：优先环境变量 DIGILIVE_PYTHON，其次 PATH 里的 python。
-const PY = process.env.DIGILIVE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+// Python 解释器：优先环境变量 DIGILIVE_PYTHON，其次已知位置的 python，最后交给 PATH。
+const PY = (() => {
+  const env = process.env.DIGILIVE_PYTHON;
+  if (env) return env;
+  const home = process.env.USERPROFILE || '';
+  const cands = [
+    `${home}\\.dsh\\dsh-runtimes\\dsh-primary-runtime\\dependencies\\python\\python.exe`,
+    'C:\\Python313\\python.exe',
+    'C:\\Python312\\python.exe',
+  ];
+  for (const c of cands) { try { if (existsSync(c)) return c; } catch {} }
+  return process.platform === 'win32' ? 'python' : 'python3';
+})();
 const ROOT = resolve('.');
 const VERSION = '2-143.0.3650.75';
 const TRUSTED = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
@@ -14,13 +25,17 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 // Sandboxed node cannot capture piped stdio from child processes, so the token
 // is written to a file and read back.
 function gecToken() {
-  const tmp = resolve(ROOT, '.gec.txt');
-  const r = spawnSync(PY, ['-c', `import gec;open(r'${tmp}','w').write(gec.generate_sec_ms_gec_v2())`], {
-    cwd: ROOT,
-    stdio: 'ignore',
-  });
-  if (r.status !== 0) throw new Error('gec failed: status ' + r.status);
-  return readFileSync(tmp, 'utf8').trim();
+  // Separate parallel jobs and pass the path as an argument, including apostrophes in user names.
+  const tmp = resolve(ROOT, '.gec-' + randomUUID() + '.txt');
+  try {
+    const r = spawnSync(PY, ['-c', 'import gec,sys;open(sys.argv[1],"w").write(gec.generate_sec_ms_gec_v2())', tmp], {
+      cwd: ROOT, windowsHide: true, stdio: 'ignore',
+    });
+    if (r.status !== 0) throw new Error('gec failed: ' + r.status);
+    return readFileSync(tmp, 'utf8').trim();
+  } finally {
+    try { unlinkSync(tmp); } catch {}
+  }
 }
 
 function ts() {
@@ -165,7 +180,7 @@ function mp3ToWav16k(mp3, wavPath) {
   const tmpMp3 = wavPath.replace(/\.wav$/i, '.tmp.mp3');
   writeFileSync(tmpMp3, mp3);
   const r = spawnSync(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y', '-i', tmpMp3, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wavPath], {
-    stdio: 'ignore',
+    windowsHide: true, stdio: 'ignore',
   });
   try { unlinkSync(tmpMp3); } catch {}
   if (r.status !== 0) throw new Error('ffmpeg failed: ' + r.status);
@@ -192,7 +207,10 @@ const write = async (t, target) => {
     try {
       const chunks = await synthRaw(t, voice, { format, rate });
       mkdirSync(dirname(target), { recursive: true });
-      mp3ToWav16k(Buffer.concat(chunks), target);
+      const buf = Buffer.concat(chunks);
+      // 服务端返回 WAV（format 指定了 pcm）时纯 JS 重采样，绕开 ffmpeg。
+      if (buf.subarray(0, 4).toString('ascii') === 'RIFF') writeFileSync(target, toWav16k([buf]));
+      else mp3ToWav16k(buf, target);
       console.log(`ok ${voice} -> ${target} (${chunks.length} audio frames)`);
       return;
     } catch (e) {

@@ -5,7 +5,10 @@ import re
 import secrets
 import sqlite3
 import threading
+import unicodedata
 import uuid
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -40,10 +43,28 @@ def connect():
     return conn
 
 
+_reader = ContextVar("store_reader", default=None)
+
+
+@contextmanager
+def read_snapshot():
+    """同一个请求的多次 q/q1 共用一个只读事务，不持有写锁或跨线程复用连接。"""
+    with closing(connect()) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        token = _reader.set(conn)
+        try:
+            yield
+        finally:
+            _reader.reset(token)
+
+
 def q(sql, args=()):
-    with connect() as conn:
-        cur = conn.execute(sql, args)
-        return cur.fetchall()
+    conn = _reader.get()
+    if conn is not None:
+        return conn.execute(sql, args).fetchall()
+    with closing(connect()) as conn:
+        return conn.execute(sql, args).fetchall()
 
 
 def q1(sql, args=()):
@@ -163,7 +184,7 @@ def _add_column(conn, table, name, ddl):
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
 
 
-LEGACY_DB = Path(r"D:\DigiLive\runtime\livestream-v1.0.4\data\livestream.db")
+LEGACY_DB = Path(os.environ.get("CTL_LEGACY_DB", r"D:\DigiLive\runtime\livestream-v1.0.4\data\livestream.db"))
 
 
 def _seed_legacy_config(conn):
@@ -200,9 +221,15 @@ def init():
             _add_column(conn, "stage", "lease_id", "TEXT NOT NULL DEFAULT ''")
             _add_column(conn, "utterance", "session_epoch", "INTEGER")
             _add_column(conn, "utterance", "run_epoch", "INTEGER")
+            _add_column(conn, "utterance", "room_id", "TEXT")
+            _add_column(conn, "inbox", "answer_provider", "TEXT")
+            _add_column(conn, "inbox", "model_ms", "INTEGER")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_switch_request "
                          "ON switch(room_id, request_id) WHERE request_id <> ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_switch_room ON switch(room_id, created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_state ON inbox(state)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_utterance_pending ON utterance(priority DESC, created_at) "
+                         "WHERE state IN ('queued','dispatching')")
             conn.execute("INSERT OR IGNORE INTO stage(id,sessionid,session_epoch,state,voice_id,lease_id,updated_at) "
                          "VALUES(1,NULL,0,'stopped',NULL,'',?)", (iso(),))
             if not conn.execute("SELECT 1 FROM meta WHERE key='catalog_version'").fetchone():
@@ -230,6 +257,47 @@ def init():
     audit("init", detail=str(DB_PATH))
 
 
+def retire_shop(room_id, reason):
+    """平台讲解权限只活一场。中断后撤销未决事务，清除核对状态，必须人工重新核卡。"""
+    def _run(conn):
+        conn.execute("UPDATE switch SET state='aborted', evidence=?, updated_at=? WHERE room_id=? "
+                     "AND request_id LIKE 'shop:%' AND state IN ('preparing','awaiting_confirmation','uncertain','failed')",
+                     (reason, iso(), room_id))
+        conn.execute("UPDATE room_card SET platform_state='unknown',card_epoch=card_epoch+1,updated_at=? "
+                     "WHERE room_id=? AND confirmation_kind='assistant' AND platform_state='confirmed'",
+                     (iso(), room_id))
+    tx(_run)
+
+
+def recover_playout():
+    """控制器取得监听端口后，处理上次退出前尚未结束的任务，绝不重发旧评论。"""
+    def _run(conn):
+        conn.execute("UPDATE room_card SET platform_state='unknown',card_epoch=card_epoch+1,updated_at=? "
+                     "WHERE confirmation_kind='assistant' AND platform_state='confirmed'", (iso(),))
+        conn.execute("UPDATE switch SET state='aborted', evidence='controller_restart', updated_at=? "
+                     "WHERE request_id LIKE 'shop:%' AND state IN ('preparing','awaiting_confirmation','uncertain','failed')",
+                     (iso(),))
+        canceled = conn.execute("UPDATE utterance SET state='canceled', reason='controller_restart' "
+                                "WHERE state IN ('queued','dispatching')").rowcount
+        unknown = conn.execute("UPDATE utterance SET state='unknown', reason='controller_restart' "
+                               "WHERE state='playing'").rowcount
+        interrupted = conn.execute("UPDATE inbox SET state='silent', reason='controller_restart', "
+                                   "answer_provider=CASE WHEN answer_provider='llm_pending' THEN NULL "
+                                   "ELSE answer_provider END WHERE state='received' AND utterance_id IS NULL").rowcount
+        conn.execute("UPDATE meta SET value='0' WHERE key='loop'")
+        if unknown:
+            conn.execute("UPDATE meta SET value='1' WHERE key='safe_hold'")
+            conn.execute("UPDATE meta SET value='controller_restart' WHERE key='hold_reason' "
+                         "AND (SELECT value FROM meta WHERE key='estop')='0'")
+        if canceled or unknown or interrupted:
+            conn.execute("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='run_epoch'")
+            conn.execute("INSERT INTO audit(at,actor,action,detail) VALUES(?,?,?,?)",
+                         (iso(), "system", "playout.recover",
+                          f"取消 {canceled}，未确定是否播完 {unknown}，中断问题 {interrupted}"))
+        return canceled, unknown, interrupted
+    return tx(_run)
+
+
 def products():
     rows = [dict(r) for r in q("SELECT * FROM product ORDER BY sku")]
     for r in rows:
@@ -241,7 +309,7 @@ def products():
     return rows
 
 
-def upsert_product(sku, name, aliases=None, status="draft", actor="operator"):
+def upsert_product(sku, name, aliases=None, status="draft", actor="operator", *, _conn=None):
     """新增/更新商品主档；资料仍须逐条 set_field 发布。"""
     sku = str(sku or "").strip()
     name = str(name or "").strip()
@@ -252,15 +320,30 @@ def upsert_product(sku, name, aliases=None, status="draft", actor="operator"):
         raise ValueError("name 最长 80 字")
     if status not in ("draft", "active"):
         raise ValueError("status 只能是 draft 或 active")
-    aliases = [str(a) for a in (aliases or []) if str(a).strip()]
+    aliases = list(dict.fromkeys(str(a).strip() for a in (aliases or []) if str(a).strip()))
+
+    def key(value):
+        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value)).casefold()
+
     def _run(conn):
+        own = {key(alias) for alias in [sku] + aliases}
+        for row in conn.execute("SELECT sku, aliases FROM product WHERE sku<>?", (sku,)):
+            others = [row["sku"]] + json.loads(row["aliases"] or "[]")
+            if any(key(alias) in own for alias in others):
+                raise ValueError(f"型号或别名已由 {row['sku']} 使用，无法唯一识别")
+
         conn.execute("""INSERT INTO product(sku,name,aliases,status,updated_at) VALUES(?,?,?,?,?)
             ON CONFLICT(sku) DO UPDATE SET name=excluded.name,aliases=excluded.aliases,
             status=excluded.status,updated_at=excluded.updated_at""",
                      (sku, name, json.dumps(aliases, ensure_ascii=False), status, iso()))
+        conn.execute("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='catalog_version'")
+        conn.execute("DELETE FROM meta WHERE key=?", ("script_review:" + sku,))
         conn.execute("INSERT INTO audit(at,actor,action,detail) VALUES(?,?,?,?)",
                      (iso(), actor, "product.upsert", f"{sku} {name}"))
-    tx(_run)
+    if _conn is not None:
+        _run(_conn)
+    else:
+        tx(_run)
     return {"sku": sku, "name": name, "aliases": aliases, "status": status}
 
 
@@ -322,14 +405,8 @@ DEFAULT_CONFIG = {
         "port": 8040,
         "room": "rehearsal",
     },
-    "screen": {
-        "enabled": False,
-        "region": [0, 0, 0, 0],
-        "interval": 3.0,
-        "only_questions": True,
-        "room": "rehearsal",
-    },
-    # 弹幕优先：画面字幕/视频号弹幕的问题插到正在播的讲解前面，答完后自动恢复循环。
+    "interaction": {"scope": "product", "auto_start": False, "presets": {}, "revision": 0},
+    # 弹幕优先：视频号弹幕的问题插到正在播的讲解前面，答完后自动恢复循环。
     # soft=True：等当前这句自然说完再开口，话术不被切断（现场听感最自然）；
     # soft=False：立刻掐断当前句，响应最快但话术会被切半句。
     "break_in": {
@@ -356,12 +433,13 @@ def config():
         saved = json.loads(row["value"]) if row and row["value"] else {}
     except ValueError:
         saved = {}
+    saved.pop("screen", None)
     return _deep_merge(DEFAULT_CONFIG, saved)
 
 
 def config_update(patch, actor="operator"):
-    merged = _deep_merge(config(), patch or {})
     with LOCK:
+        merged = _deep_merge(config(), patch or {})
         conn = connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -399,14 +477,26 @@ def fact_map(sku):
 FIELD_UNITS = {
     "weight": ("kg", "公斤", "斤"),
     "load": ("kg", "公斤", "斤"),
-    "size": ("cm", "厘米"),
+    "size": ("cm", "厘米", "寸"),
+    "capacity": ("升", "L"),
     "battery": ("wh", "瓦时"),
     "range": ("km", "公里"),
     "charging": ("小时", "h", "分钟", "min"),
 }
-NUMERIC_FIELDS = {"weight", "load", "battery", "range", "charging"}
+NUMERIC_FIELDS = {"weight", "load", "battery", "range", "charging", "capacity"}
 NUMERIC = re.compile(r"^约?\s*(\d+(?:\.\d{1,2})?)\s*(kg|公斤|斤|wh|瓦时|km|公里|小时|h|分钟|min|cm|厘米)?$", re.I)
 SIZE = re.compile(r"^\d+(?:\.\d+)?(?:\s*[×xX*]\s*\d+(?:\.\d+)?){0,2}$")
+
+
+def _check_day(label, value):
+    if not value:
+        return
+    try:
+        parsed = datetime.strptime(str(value), "%Y-%m-%d")
+    except ValueError:
+        raise ValueError(f"{label} 必须是有效的 YYYY-MM-DD 日期") from None
+    if parsed.strftime("%Y-%m-%d") != value:
+        raise ValueError(f"{label} 必须是 YYYY-MM-DD")
 
 
 def validate_fact(sku, field, value, unit, source_quote):
@@ -418,16 +508,19 @@ def validate_fact(sku, field, value, unit, source_quote):
         raise ValueError("必须提供可回查的出处原文")
     if len(str(source_quote).strip()) < 4:
         raise ValueError("出处原文过短，无法回查")
+    number = None
     if field in NUMERIC_FIELDS:
-        if field == "range" and re.match(r"^\d+(?:\.\d+)?\s*[-–—~至到]\s*\d+(?:\.\d+)?$", val):
-            pass
-        elif not NUMERIC.match(unicodedata_normalize(val)):
+        interval = re.fullmatch(r"(\d+(?:\.\d{1,2})?)\s*[-–—~至到]\s*(\d+(?:\.\d{1,2})?)", val)
+        if field in ("range", "charging") and interval:
+            if not 0 < float(interval[1]) <= float(interval[2]):
+                raise ValueError("区间下限须大于零，且不能大于上限")
+        elif not (number := NUMERIC.fullmatch(unicodedata_normalize(val))):
             raise ValueError(f"{field} 必须是可核对的数值（可带单位），不能是“{val}”这类占位文本")
     elif field == "size":
-        if not SIZE.match(val):
+        if not SIZE.match(val) or (unit == "寸" and re.search(r"[×xX*]", val)):
             raise ValueError(f"size 必须是数字或“长 × 宽 × 高”，当前为“{val}”")
     elif field == "detach":
-        if not re.match(r"^(可以|能|可|不能|不可)", val):
+        if not re.fullmatch(r"(?:可以|可|能|不能|不可|不可以)(?:拆卸|拆下(?:来)?|拆|取下|拿下)?[。！!]?", val):
             raise ValueError("detach 只能是“可以/不能”这类明确结论")
     allowed = FIELD_UNITS.get(field)
     if allowed:
@@ -435,22 +528,35 @@ def validate_fact(sku, field, value, unit, source_quote):
         if u.lower() not in {a.lower() for a in allowed}:
             raise ValueError(f"{field} 的单位必须是 {'/'.join(allowed)}，当前为“{u or '空'}”")
 
+        if number and number.group(2):
+            names = {"公斤": "kg", "公里": "km", "瓦时": "wh", "小时": "h", "分钟": "min"}
+            embedded, selected = number.group(2).lower(), u.lower()
+            if names.get(embedded, embedded) != names.get(selected, selected):
+                raise ValueError(f"数值中的单位 {embedded} 与所选单位 {u} 不一致")
+            val = f"{'约' if val.startswith('约') else ''}{number.group(1)}"
+    return val
+
 
 def unicodedata_normalize(value):
     return str(value).replace(" ", "")
 
 
 def set_field(sku, field, value, unit="", condition="", source_quote="", speakable=True,
-              valid_from="", valid_to="", status="approved", actor="operator"):
-    validate_fact(sku, field, value, unit, source_quote)
-    for label, v in (("valid_from", valid_from), ("valid_to", valid_to)):
-        if v and not re.match(r"^\d{4}-\d{2}-\d{2}$", str(v)):
-            raise ValueError(f"{label} 必须是 YYYY-MM-DD")
+              valid_from="", valid_to="", status="approved", actor="operator", *, _conn=None):
+    unit = str(unit or "").strip()
+    value = validate_fact(sku, field, value, unit, source_quote)
+    _check_day("生效日期", valid_from)
+    _check_day("失效日期", valid_to)
+    if valid_from and valid_to and valid_from > valid_to:
+        raise ValueError("生效日期不能晚于失效日期")
     is_test = 1 if ("【测试" in str(source_quote) or str(status) == "test") else 0
     def _run(conn):
+        if not conn.execute("SELECT 1 FROM product WHERE sku=?", (sku,)).fetchone():
+            raise ValueError("未知商品型号")
         conn.execute("""INSERT INTO fact(sku,field,value,unit,condition,source_quote,speakable,valid_from,valid_to,status,verified_by,verified_at,is_test)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(sku,field) DO UPDATE SET value=excluded.value,unit=excluded.unit,
+            source_id=CASE WHEN fact.source_quote=excluded.source_quote THEN fact.source_id ELSE '' END,
             condition=excluded.condition,source_quote=excluded.source_quote,speakable=excluded.speakable,
             valid_from=excluded.valid_from,valid_to=excluded.valid_to,status=excluded.status,
             verified_by=excluded.verified_by,verified_at=excluded.verified_at,is_test=excluded.is_test""",
@@ -458,14 +564,15 @@ def set_field(sku, field, value, unit="", condition="", source_quote="", speakab
                       valid_from, valid_to, status, actor, iso(), is_test))
         conn.execute("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='catalog_version'")
         ver = conn.execute("SELECT value FROM meta WHERE key='catalog_version'").fetchone()["value"]
+        conn.execute("DELETE FROM meta WHERE key=?", ("script_review:" + sku,))
         # 每次发布都留不可变历史，回答只引用发布时的版本与原文。
         conn.execute("""INSERT INTO fact_history(sku,field,value,unit,condition,source_quote,catalog_version,recorded_at)
             VALUES(?,?,?,?,?,?,?,?)""",
                      (sku, field, str(value), unit, condition, source_quote, int(ver), iso()))
+        conn.execute("INSERT INTO audit(at,actor,action,detail) VALUES(?,?,?,?)",
+                     (iso(), actor, "catalog.update", f"{sku}.{field} -> version {ver}"))
         return int(ver)
-    ver = tx(_run)
-    audit("catalog.update", actor, f"{sku}.{field} -> version {ver}")
-    return ver
+    return _run(_conn) if _conn is not None else tx(_run)
 
 
 def room_card(room_id):
@@ -474,6 +581,20 @@ def room_card(room_id):
         return {"room_id": room_id, "sku": None, "card_id": None, "card_epoch": 0,
                 "platform_state": "unknown", "confirmation_kind": "", "confirmed_at": ""}
     return dict(r)
+
+
+def card_ready(card, mode, card_mode):
+    if not card.get("sku") or card.get("platform_state") != "confirmed":
+        return False
+    if card.get("confirmation_kind") == "assistant":
+        return bool(str(card.get("card_id") or "").startswith("wx:") and
+                    q1("SELECT 1 FROM product WHERE sku=? AND status='active'", (card["sku"],)))
+    if mode != "live":
+        return True
+    if (card_mode == "mock" or card.get("confirmation_kind") not in ("manual", "official", "oba")
+            or not card.get("card_id") or str(card["card_id"]).lower().startswith("mock-")):
+        return False
+    return bool(q1("SELECT 1 FROM product WHERE sku=? AND status='active'", (card["sku"],)))
 
 
 def ensure_room(room_id):
@@ -501,13 +622,15 @@ def _parse_time(value):
     if not v:
         return None
     try:
+        if re.fullmatch(r"\d{10}(?:\.\d+)?|\d{13}", v):
+            return datetime.fromtimestamp(float(v) / (1000 if len(v) == 13 and "." not in v else 1), LOCAL_TZ)
         if v.endswith("Z"):
             v = v[:-1] + "+00:00"
         dt = datetime.fromisoformat(v)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=LOCAL_TZ)
         return dt
-    except ValueError:
+    except (ValueError, OSError, OverflowError):
         return None
 
 
@@ -535,9 +658,16 @@ def inbox_mark(row_id, state, reason="", sku=None, field=None, utterance_id=None
     tx(_run)
 
 
+def inbox_provider(row_id, provider, model_ms=None):
+    tx(lambda conn: conn.execute("UPDATE inbox SET answer_provider=?,model_ms=? WHERE id=?",
+                                 (provider, model_ms, row_id)))
+
+
 def inbox_recent(limit=30):
-    rows = q("SELECT id,source,room_id,event_id,text,state,reason,sku,field,"
-             "received_at AS created_at,occurred_at FROM inbox ORDER BY id DESC LIMIT ?", (int(limit),))
+    rows = q("SELECT i.id,i.source,i.room_id,i.event_id,i.text,i.state,i.reason,i.sku,i.field,"
+             "i.received_at AS created_at,i.occurred_at,i.utterance_id,i.answer_provider,i.model_ms,"
+             "u.text AS reply_text,u.state AS playback_state,u.reason AS playback_reason,u.spoke_at AS spoke_at FROM inbox i "
+             "LEFT JOIN utterance u ON u.id=i.utterance_id ORDER BY i.id DESC LIMIT ?", (int(limit),))
     return [dict(r) for r in rows]
 
 
@@ -548,20 +678,32 @@ def comment_counts():
 
 def utterance_add(kind, text, sku=None, card_epoch=None, catalog_version=None, priority=5,
                   expires_seconds=30, evidence=None, actor="system", max_pending=None,
-                  session_epoch=None, run_epoch=None):
+                  session_epoch=None, run_epoch=None, room_id=None, valid_until=""):
     uid = str(uuid.uuid4())
     created = now()
-    exp = (created + timedelta(seconds=expires_seconds)).isoformat(timespec="seconds")
+    expires = created + timedelta(seconds=expires_seconds)
+    if valid_until:
+        midnight = datetime.strptime(valid_until, "%Y-%m-%d").replace(tzinfo=LOCAL_TZ) + timedelta(days=1)
+        expires = min(expires, midnight)
+    exp = expires.isoformat(timespec="seconds")
     def _run(conn):
+        # 生成回答期间若发生急停/安全保持/恢复，不能把旧回答塞进新的运行周期。
+        # 与 INSERT 处于同一写事务，急停要么阻止入队，要么清掉已入队的回答。
+        if kind in ("answer", "handoff", "spot") and run_epoch is not None:
+            saved = conn.execute("SELECT value FROM meta WHERE key='run_epoch'").fetchone()
+            if saved and int(saved["value"]) != run_epoch:
+                return False
         if max_pending is not None:
             n = conn.execute("SELECT COUNT(*) n FROM utterance WHERE state IN ('queued','dispatching')").fetchone()["n"]
             if n >= max_pending:
                 raise BufferError("待播队列已满，请稍后再试")
-        conn.execute("""INSERT INTO utterance(id,kind,text,sku,card_epoch,catalog_version,priority,state,reason,created_at,expires_at,evidence,session_epoch,run_epoch)
-            VALUES(?,?,?,?,?,?,?,'queued','',?,?,?,?,?)""",
+        conn.execute("""INSERT INTO utterance(id,kind,text,sku,card_epoch,catalog_version,priority,state,reason,created_at,expires_at,evidence,session_epoch,run_epoch,room_id)
+            VALUES(?,?,?,?,?,?,?,'queued','',?,?,?,?,?,?)""",
                      (uid, kind, text, sku, card_epoch, catalog_version, priority, iso(created), exp,
-                      json.dumps(evidence or [], ensure_ascii=False), session_epoch, run_epoch))
-    tx(_run)
+                      json.dumps(evidence or [], ensure_ascii=False), session_epoch, run_epoch, room_id))
+        return True
+    if not tx(_run):
+        return None
     audit("utterance.enqueue", actor, f"{kind} {uid[:8]} sku={sku}")
     return get_utterance(uid)
 
@@ -571,15 +713,16 @@ def get_utterance(uid):
     return dict(r) if r else None
 
 
-def claim_utterance():
+def claim_utterance(answers_only=False):
     """取一条最急的待播，并原子地置为 dispatching。
 
     同一秒可能涌入多条弹幕，created_at 只到秒级会并列；再按 rowid 兜底，
     保证「多观众同时提问」严格按到达顺序播放，不会因排序不稳定而乱序。
     """
     def _run(conn):
-        row = conn.execute("SELECT * FROM utterance WHERE state='queued' "
-                           "ORDER BY priority DESC, created_at, rowid LIMIT 1").fetchone()
+        kinds = " AND kind IN ('answer','handoff','spot')" if answers_only else ""
+        row = conn.execute("SELECT * FROM utterance WHERE state='queued'" + kinds +
+                           " ORDER BY priority DESC, created_at, rowid LIMIT 1").fetchone()
         if not row:
             return None
         conn.execute("UPDATE utterance SET state='dispatching' WHERE id=?", (row["id"],))
@@ -597,7 +740,7 @@ def utterance_state(uid, state, reason="", fields=None):
 
 def cancel_queued(reason="estop"):
     def _run(conn):
-        n = conn.execute("UPDATE utterance SET state='canceled', reason=? WHERE state='queued'", (reason,)).rowcount
+        n = conn.execute("UPDATE utterance SET state='canceled', reason=? WHERE state IN ('queued','dispatching')", (reason,)).rowcount
         return n
     n = tx(_run)
     audit("queue.cancel", "system", f"{reason} {n} 条")
@@ -614,7 +757,7 @@ def queue_snapshot():
 
 
 def utterance_recent(limit=30):
-    return [dict(r) for r in q("SELECT id,kind,text,sku,state,reason,created_at,dispatched_at,spoke_at,ended_at FROM utterance ORDER BY created_at DESC LIMIT ?", (limit,))]
+    return [dict(r) for r in q("SELECT id,kind,text,sku,state,reason,created_at,dispatched_at,spoke_at,ended_at,room_id,card_epoch,catalog_version,session_epoch FROM utterance ORDER BY created_at DESC LIMIT ?", (limit,))]
 
 
 def stage_get():
@@ -663,6 +806,15 @@ def stage_release(lease):
     return bool(tx(_run))
 
 
+def stage_release_observed(stage):
+    """引擎查询在事务外，返回时只清理发起查询时看到的那一代舞台。"""
+    def _run(conn):
+        return conn.execute("UPDATE stage SET sessionid=NULL, state='stopped', lease_id='', updated_at=? "
+                            "WHERE id=1 AND sessionid=? AND session_epoch=? AND lease_id=?",
+                            (iso(), stage["sessionid"], stage["session_epoch"], stage["lease_id"])).rowcount
+    return bool(tx(_run))
+
+
 def stage_state(state, lease=None):
     def _run(conn):
         if lease is None:
@@ -672,8 +824,8 @@ def stage_state(state, lease=None):
     tx(_run)
 
 
-def stage_age_seconds():
-    st = stage_get()
+def stage_age_seconds(stage=None):
+    st = stage if stage is not None else stage_get()
     t = _parse_time(st.get("updated_at"))
     return None if not t else (now() - t).total_seconds()
 
@@ -706,12 +858,17 @@ def ticket_revoke(ticket):
     tx(_run)
 
 
-def loop_flag(on=None):
+def loop_flag(on=None, *, cancel_scripts_in=None):
     if on is None:
         row = q1("SELECT value FROM meta WHERE key='loop'")
         return row["value"] == "1" if row else False
     def _run(conn):
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('loop',?)", ("1" if on else "0",))
+        # 仅操作员明确停止循环时清理本房间预排讲解。临时插播、当前句和在途回答不受影响。
+        if not on and cancel_scripts_in is not None:
+            conn.execute("UPDATE utterance SET state='canceled', reason='loop_off' "
+                         "WHERE room_id=? AND kind IN ('script','script_batch') "
+                         "AND state IN ('queued','dispatching')", (cancel_scripts_in,))
     tx(_run)
     return on
 
@@ -721,26 +878,67 @@ def scripts():
     return json.loads(row["value"]) if row else []
 
 
-def set_scripts(items, actor="operator"):
-    """整表替换循环讲解稿；每项 {sku,text}，发言前仍受商品/卡代际门禁约束。"""
+def script_review(sku):
+    row = q1("SELECT value FROM meta WHERE key=?", ("script_review:" + str(sku),))
+    if not row:
+        return None
+    saved = json.loads(row["value"])
+    return {**saved, "valid": saved["until"] >= today()}
+
+
+def script_ready(sku, mode):
+    if mode != "live":
+        return True
+    return bool((script_review(sku) or {}).get("valid"))
+
+
+def set_scripts(items, actor="operator", *, sku_only="", approved_until="", expected_version=None, _conn=None):
+    """替换讲稿。单品保存保留其他 SKU，核对信息随稿件或商品依据变更而失效。"""
     if not isinstance(items, list):
         raise ValueError("scripts 必须是列表")
     clean = []
     for item in items:
         sku = str(item.get("sku") or "").strip()
         text = str(item.get("text") or "").strip()
-        if not sku or not text:
-            raise ValueError("每条讲解稿都必须有 sku 和 text")
+        if not sku or not text or (sku_only and sku != sku_only):
+            raise ValueError("每条讲解稿都必须有正确的 sku 和 text")
         clean.append({"sku": sku, "text": text})
     if not clean:
         raise ValueError("讲解稿不能为空")
+    if approved_until:
+        _check_day("核对有效期", approved_until)
+        if not sku_only or approved_until < today() or expected_version is None:
+            raise ValueError("正式讲稿需要当前资料版本和未过期的核对日期")
+
     def _run(conn):
+        version = int(conn.execute("SELECT value FROM meta WHERE key='catalog_version'").fetchone()["value"])
+        if expected_version is not None and int(expected_version) != version:
+            raise ValueError("商品资料或讲稿已更新，请刷新核实后再保存")
+        if sku_only:
+            previous = conn.execute("SELECT value FROM meta WHERE key='scripts'").fetchone()
+            all_items = [x for x in (json.loads(previous["value"]) if previous else []) if x.get("sku") != sku_only] + clean
+            conn.execute("DELETE FROM meta WHERE key=?", ("script_review:" + sku_only,))
+        else:
+            all_items = clean
+            conn.execute("DELETE FROM meta WHERE key GLOB 'script_review:*'")
+        if approved_until:
+            if not conn.execute("SELECT 1 FROM product WHERE sku=? AND status='active'", (sku_only,)).fetchone():
+                raise ValueError("核对正式讲稿前，请先启用已核实的商品")
+            row = conn.execute("SELECT MIN(valid_to) AS end FROM fact WHERE sku=? AND status='approved' "
+                               "AND speakable=1 AND is_test=0 AND valid_to>=?", (sku_only, today())).fetchone()
+            if row["end"] and approved_until > row["end"]:
+                raise ValueError(f"讲稿核对日期不能超过商品资料有效期 {row['end']}")
+            review = {"version": version + 1, "by": actor, "at": iso(), "until": approved_until}
+            conn.execute("INSERT INTO meta(key,value) VALUES(?,?)", ("script_review:" + sku_only, json.dumps(review)))
+        conn.execute("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='catalog_version'")
+        conn.execute("UPDATE utterance SET state='canceled',reason='scripts_changed' "
+                     "WHERE kind IN ('script','script_batch') AND state IN ('queued','dispatching')")
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('scripts',?)",
-                     (json.dumps(clean, ensure_ascii=False),))
+                     (json.dumps(all_items, ensure_ascii=False),))
         conn.execute("INSERT INTO audit(at,actor,action,detail) VALUES(?,?,?,?)",
-                     (iso(), actor, "scripts.update", f"{len(clean)} 条"))
-    tx(_run)
-    return len(clean)
+                     (iso(), actor, "scripts.update", f"{sku_only or '全部'} {len(clean)} 条 核对至 {approved_until or '未核对'}"))
+        return len(all_items)
+    return _run(_conn) if _conn is not None else tx(_run)
 
 
 def script_index():
@@ -785,6 +983,11 @@ def switch_create(room_id, from_sku, to_sku, request_id, expected_epoch, deadlin
     if out["result"] in ("new", "existing"):
         audit("switch.create", "operator", f"{room_id} {from_sku}->{to_sku} ({out['id'][:8]}) {out['result']}")
     return out
+
+
+def switch_by_request(room_id, request_id):
+    row = q1("SELECT * FROM switch WHERE room_id=? AND request_id=?", (room_id, request_id))
+    return dict(row) if row else None
 
 
 def switch_get(sid):
@@ -842,10 +1045,16 @@ def switch_confirm(sid, kind, observed_card_id="", room_id="", evidence="", acto
             return "room_unknown"
         if expected_epoch is None or int(expected_epoch) != int(cur["card_epoch"]):
             return "epoch_mismatch"
-        expected_card = f"mock-{s['to_sku']}" if kind == "mock" else str(observed_card_id)
+        expected_card = f"mock-{s['to_sku']}"
         if not observed_card_id:
             return "observed_missing"
+        if kind == "assistant" and (actor != "assistant" or not s["request_id"].startswith("shop:")
+                                    or not observed_card_id.startswith("wx:") or not evidence.strip()):
+            return "card_mismatch"
         if kind == "mock" and observed_card_id != expected_card:
+            return "card_mismatch"
+        if kind == "manual" and (not evidence.strip() or observed_card_id.lower().startswith("mock-")
+                                 or (s["to_sku"] != cur["sku"] and observed_card_id == cur["card_id"])):
             return "card_mismatch"
         epoch = int(cur["card_epoch"]) + 1
         conn.execute("""UPDATE room_card SET sku=?, card_id=?, platform_state='confirmed', confirmation_kind=?,
@@ -884,7 +1093,7 @@ def switch_fail(sid, reason, actor="operator"):
 
 
 def switch_reconcile(sid, observed_card_id, room_id="", expected_epoch=None, kind="mock",
-                     evidence="local-simulation", actor="operator"):
+                     evidence="local-simulation", actor="operator", observed_sku=""):
     """超时/失败后人工对账：只接受明确观测到的卡；确认后卡片才恢复可播。"""
     def _run(conn):
         s = conn.execute("SELECT * FROM switch WHERE id=?", (sid,)).fetchone()
@@ -908,8 +1117,15 @@ def switch_reconcile(sid, observed_card_id, room_id="", expected_epoch=None, kin
             if observed_card_id not in candidates:
                 return "card_mismatch"
             sku = candidates[observed_card_id]
+        elif kind == "manual":
+            sku = observed_sku
+            if (not room_id or expected_epoch is None or not evidence.strip()
+                    or observed_card_id.lower().startswith("mock-")
+                    or not sku or sku not in (s["from_sku"], s["to_sku"])
+                    or (sku != cur["sku"] and observed_card_id == cur["card_id"])):
+                return "card_mismatch"
         else:
-            sku = str(observed_card_id)
+            return "card_mismatch"
         epoch = int(cur["card_epoch"]) + 1
         conn.execute("""UPDATE room_card SET sku=?, card_id=?, platform_state='confirmed', confirmation_kind=?,
             confirmed_at=?, card_epoch=?, updated_at=? WHERE room_id=?""",
@@ -926,19 +1142,20 @@ def switch_reconcile(sid, observed_card_id, room_id="", expected_epoch=None, kin
     return "ok"
 
 
-def switches_recent(limit=10):
-    return [dict(r) for r in q("SELECT * FROM switch ORDER BY created_at DESC LIMIT ?", (limit,))]
+def switches_recent(limit=10, room=None):
+    where, args = (" WHERE room_id=?", (room, limit)) if room is not None else ("", (limit,))
+    return [dict(r) for r in q("SELECT * FROM switch" + where + " ORDER BY created_at DESC, rowid DESC LIMIT ?", args)]
 
 
 def audit_tail(limit=30):
     return [dict(r) for r in q("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,))]
 
 
-def stats():
+def stats(queue=None):
     return {
         "catalog_version": catalog_version(),
-        "products": len(products()),
+        "products": q1("SELECT COUNT(*) AS n FROM product")["n"],
         "inbox": comment_counts(),
-        "queue": len(queue_snapshot()),
+        "queue": len(queue if queue is not None else queue_snapshot()),
         "loop": loop_flag(),
     }

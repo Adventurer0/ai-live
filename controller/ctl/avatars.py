@@ -3,6 +3,7 @@
 形象由 LiveTalking 使用 data/avatars/<id>/ 目录（coords.pkl + full_imgs/face_imgs）。
 切换形象需要重启引擎；控制器把选择写入 data/engine-avatar.txt，适配器启动时读取。
 """
+import hashlib
 import json
 import os
 import re
@@ -36,8 +37,25 @@ def avatar_path(avatar_id):
     return p
 
 
+# 选用原素材里的自然闭口帧作为静态封面。只对已核对的帧生效，
+# 同名形象重新训练、文件缺失或内容改变时，仍按通用逻辑选取缩略图。
+_PORTRAITS = {
+    "model_1206": ("00000169.png", "474e369e17df6ca3abded8fb3ff18031422c681fdfc1072efcfabecd30ba252d"),
+    "model_1207": ("00000233.png", "96e931731c94ab852024e29913abf7c12cde584775430eef690201f767e8220c"),
+}
+
+
 def thumb_path(avatar_id):
     p = avatar_path(avatar_id)
+    preferred = _PORTRAITS.get(p.name)
+    if preferred:
+        name, fingerprint = preferred
+        frame = p / "full_imgs" / name
+        try:
+            if frame.is_file() and frame.stat().st_size <= 2_000_000 and hashlib.sha256(frame.read_bytes()).hexdigest() == fingerprint:
+                return frame
+        except OSError:
+            pass
     return _first_image(p / "full_imgs") or _first_image(p / "face_imgs")
 
 

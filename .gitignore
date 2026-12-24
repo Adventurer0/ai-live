@@ -18,6 +18,10 @@ yarn-error.log*
 controller/data/
 controller/logs/
 logs/
+
+# 二进制依赖：ffmpeg 由 tools/fetch-ffmpeg 或环境变量提供，不进仓库
+controller/tools/ffmpeg.exe
+*.tmp.wav
 *.db
 *.sqlite
 *.sqlite3
@@ -57,3 +61,48 @@ NUL
 COM1
 COM2
 LPT1
+
+# 本机控制台日志
+controller/logs-controller.*
+
+# 本地安装、运行时和账号数据
+/runtime/
+/tools/
+/controller/python/
+**/WebView2/
+**/*.WebView2/
+**/User Data/
+**/Cookies
+**/Login Data
+**/Local State
+**/Session Storage/
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+*.pem
+*.pfx
+*.p12
+*.key
+*.bak
+
+# 模型、音视频与安装产物
+*.pth
+*.pt
+*.safetensors
+*.onnx
+*.pkl
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.avi
+*.wav
+*.mp3
+*.exe
+*.msi
+*.dll
+*.nupkg
+*.7z.*
+/交接文档.md
+/controller/run_ctl.py
+/controller/start-detached.bat
