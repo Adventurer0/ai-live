@@ -6,7 +6,7 @@ const DigiDrafts = (() => {
     fact: ['fact-field','fact-value','fact-unit','fact-condition','fact-quote','fact-from','fact-to','fact-speakable'],
     llm: ['llm-model','llm-temp','llm-mode','llm-prompt'],
     tts: ['tts-model','tts-voice','tts-format'],
-    voice: ['voice-select','voice-custom'],
+    voice: ['voice-select','voice-custom','voice-locked'],
     dm: ['dm-host','dm-port','dm-room'],
     preset: ['dm-presets'],
   };

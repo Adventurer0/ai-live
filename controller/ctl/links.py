@@ -112,7 +112,9 @@ def catalog():
                 sample += line
             if len(sample) >= 110:
                 break
-        items[sku] = dict(sku=sku, name=p["name"], aliases=p.get("aliases") or [], quotes=quotes(fact),
+        references = sorted({n for line in lines for match in _REF.finditer(unicodedata.normalize("NFKC", line))
+                             if (n := number(match[1] or match[2]))})
+        items[sku] = dict(references=references, sku=sku, name=p["name"], aliases=p.get("aliases") or [], quotes=quotes(fact),
                           price_until=(fact or {}).get("valid_to", ""), script_until=review.get("until", ""),
                           ready=bool(review.get("valid") and lines), sample=sample)
     return items
@@ -155,7 +157,15 @@ def validate(data, items, *, complete=True):
         if not 1 <= len(talk) <= 280 or _BANNED_TALK.search(talk) or interaction.private(talk):
             raise ValueError(f"「{product['name']}」需要 1 到 280 字的共用短讲，不带链接、售价或联系方式")
         talks[sku] = talk
-        links.append(dict(number=n, sku=sku, quote=row["quote"]))
+        binding = dict(number=n, sku=sku, quote=row["quote"])
+        if row.get("product_id"):
+            key = row["product_id"]
+            if not isinstance(key, str) or not re.fullmatch(r"[\w.-]{1,96}", key):
+                raise ValueError(f"{n} 号商品 ID 格式不正确")
+            if any(b.get("product_id") == key for b in links):
+                raise ValueError(f"{n} 号商品 ID 重复，请重新读取本场货架")
+            binding["product_id"] = key
+        links.append(binding)
     return {"links": sorted(links, key=lambda r: r["number"]), "talks": talks, "seconds": seconds}
 
 

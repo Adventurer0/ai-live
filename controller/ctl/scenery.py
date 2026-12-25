@@ -47,6 +47,57 @@ def default_folder():
     return store.DB_PATH.parent.resolve() / "商品视频"
 
 
+def valid_clip(value):
+    '''只接受素材库根目录或一级子目录下的视频，拒绝绝对路径、盘符和上级目录。'''
+    if (not isinstance(value, str) or not 1 <= len(value) <= 512 or value.count("/") > 1
+            or any(part in ("", ".", "..") or part[0] == "." or part[-1] in " ."
+                   or re.search(r'[\\:<>"|?*\x00-\x1f]', part) for part in value.split("/"))
+            or Path(value).suffix.lower() not in VIDEO_TYPES):
+        raise ValueError("请选择素材目录内的视频，最多支持一级子文件夹")
+    return value
+
+
+def playlists_for(value):
+    if not isinstance(value, dict) or len(value) > 200:
+        raise ValueError("请检查各商品的轮播列表")
+    out = {}
+    for sku, entries in value.items():
+        if (not isinstance(sku, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", sku)
+                or not isinstance(entries, list) or len(entries) > 100):
+            raise ValueError("每件商品最多选择 100 个轮播视频")
+        picks = [valid_clip(v) for v in entries]
+        if len({_name(v) for v in picks}) != len(picks):
+            raise ValueError("同一轮播列表里不能重复选择视频")
+        out[sku] = picks
+    return out
+
+
+def video_library(folder):
+    '''只列出用户所选目录中的本地影片名称，不读取视频内容。'''
+    directory = folder_path(folder)
+    if not directory:
+        return []
+    root = directory.resolve(strict=True)
+    clips = []
+
+    def add(p):
+        if p.suffix.lower() in VIDEO_TYPES and _local(p, root) and p.is_file():
+            clips.append(valid_clip(p.relative_to(directory).as_posix()))
+            if len(clips) > 1500:
+                raise ValueError("素材超过 1500 个，请选择范围更小的文件夹")
+
+    for p in directory.iterdir():
+        if p.name.startswith(".") or not _local(p, root):
+            continue
+        if p.is_dir():
+            for child in p.iterdir():
+                if not child.name.startswith("."):
+                    add(child)
+        else:
+            add(p)
+    return sorted(clips, key=lambda v: (_name(str(Path(v).parent)), _order(Path(v))))
+
+
 def validate_video(video):
     if (os.environ.get("DIGILIVE_WORKBENCH_OUTPUT") in ("audio", "external")
             and isinstance(video, dict) and video.get("mode") == "mix"):
@@ -59,7 +110,11 @@ def validate_video(video):
         except OSError as exc:
             raise ValueError("无法创建默认素材目录，请选择其他本机文件夹") from exc
     root = folder_path(video.get("folder"))
+    playlists = playlists_for(video.get("playlists", {}))
+    if any(playlists.values()) and root is None:
+        raise ValueError("请先选择轮播视频所在的素材目录")
     return dict(mode=video["mode"], folder=str(root or ""), enabled=video.get("enabled") is True,
+                playlists=playlists,
                 scale=links.bounded(video.get("scale"), 20, 100, "人物大小"),
                 x=links.bounded(video.get("x"), 0, 100, "水平位置"),
                 y=links.bounded(video.get("y"), 0, 100, "垂直位置"))
@@ -82,7 +137,7 @@ def _local(p, root):
         return False
 
 
-def scan(folder, products):
+def scan(folder, products, playlists=None):
     """根目录只认商品全名和数字尾号。同名子文件夹内允许任意片名，不做子串猜测。"""
     files = {sku: [] for sku in products}
     if not folder:
@@ -105,7 +160,17 @@ def scan(folder, products):
             sku = names.get(key) or names.get(re.sub(r"[_ -]+\d+$", "", key))
             if sku:
                 files[sku].append(p)
-    return {sku: sorted(paths, key=_order) for sku, paths in files.items()}
+    files = {sku: sorted(paths, key=_order) for sku, paths in files.items()}
+    # 缺片时跳过，不自动借用同名文件或其他商品的视频。显式空列表代表中性底。
+    for sku, playlist in playlists_for(playlists or {}).items():
+        if sku not in files:
+            continue
+        files[sku] = []
+        for rel in playlist:
+            path = directory / rel
+            if _local(path.parent, root) and _local(path, root) and path.is_file():
+                files[sku].append(path)
+    return files
 
 
 def decoder_args(path, single):
@@ -161,7 +226,7 @@ class Background:
     def configure(self, video, products):
         error = ""
         try:
-            files = scan(video["folder"], products)
+            files = scan(video["folder"], products, video.get("playlists"))
         except (OSError, ValueError, RuntimeError):
             files = {}
             error = "素材目录不可用，已切换到中性底"
@@ -193,7 +258,8 @@ class Background:
                         output=seen, error=self.error, mode=self.cfg["mode"], generation=self.gen,
                         ready=seen and self.phase in ("playing", "neutral"))
             if detail:
-                data["files"] = {k: [p.name for p in paths] for k, paths in self.files.items()}
+                data["files"] = {k: [p.relative_to(self.cfg["folder"]).as_posix() if self.cfg.get("folder") else p.name
+                                     for p in paths] for k, paths in self.files.items()}
             return data
 
     def _decode(self, gen, path, single):

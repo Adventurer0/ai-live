@@ -133,6 +133,27 @@ class ParserTest(unittest.TestCase):
                 scenery.folder_path("../other")
             self.assertIn("-an", scenery.decoder_args(root / "样例乙.mov", True))
 
+    def test_user_playlist_can_mix_filenames_and_control_order_without_copying(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"骑行").mkdir()
+            for name in ("片段三.mp4", "样例甲.mov", "骑行/片段2.mp4", "骑行/片段10.mp4", "资料.txt"):
+                (root/name).touch()
+            items = {"A": {"name": "样例甲"}, "B": {"name": "样例乙"}}
+            manual = {"A": ["骑行/片段10.mp4", "消失.mp4", "片段三.mp4"], "B": ["骑行/片段2.mp4"]}
+            self.assertEqual(scenery.video_library(tmp)[-2:], ["骑行/片段2.mp4", "骑行/片段10.mp4"])
+            v = scenery.validate_video(dict(links.DEFAULT["video"], folder=tmp, playlists=manual))
+            selected = scenery.scan(tmp, items, v["playlists"])
+            self.assertEqual(selected["A"], [root/"骑行/片段10.mp4", root/"片段三.mp4"])
+            self.assertEqual(selected["B"], [root/"骑行/片段2.mp4"])
+            self.assertEqual(scenery.scan(tmp, items, {"A":[]})["A"], [])
+            self.assertEqual(scenery.scan(tmp, items)["A"], [root/"样例甲.mov"])
+            for name in ("../file.mp4", "/absolute.mp4", "file:leak.mp4", "x/y/z.mp4", "私有.txt", r"..\a.mp4"):
+                with self.assertRaises(ValueError):
+                    scenery.validate_video(dict(v, playlists={"A":[name]}))
+            with self.assertRaises(ValueError):
+                scenery.validate_video(dict(v, playlists={"A":["a.mp4","A.mp4"]}))
+
     def test_neutral_frame_needs_current_output_ack(self):
         bg = scenery.Background()
         try:
@@ -228,6 +249,45 @@ class DirectorTest(unittest.TestCase):
         self.step()
         self.assertEqual(self.d.phase, "holding")
         return texts
+
+    def test_shelf_price_and_platform_identity_are_both_required(self):
+        for row in self.bridge.rows.values():
+            row["priceKind"] = "fixed"
+        self.bridge.rows[2].update(price="1340", priceKind="promotion", originalPrice="1480")
+        data = self.d.command({"action":"read"})
+        self.assertIn("价格", data["conflicts"]["2"])
+        plan = self.d.command(dict(action="plan", revision=self.d.cfg["revision"], text="讲讲二号链接"))
+        self.assertFalse(plan["switch"])
+        self.assertNotIn("1450", plan["plan"])
+        self.assertIn("商品 ID", data["conflicts"]["1"])
+        self.assertEqual(web._playout({"action":"loop_on"})[0], 409)
+        self.assertEqual(web._resolve("2号链接多少钱",web.ctx_for("rehearsal"),store.config())["action"],"silent")
+        self.assertFalse(self.bridge.calls)
+        self.t += 181
+        stale = self.d.status()
+        self.assertEqual(len(stale["observed"]), 3)
+        self.assertFalse(stale["read_id"])
+        settings = config()
+        for r in settings["links"]:
+            r["product_id"] = "ID"+str(r["number"])
+        self.bridge.rows[2].update(price="1450", priceKind="fixed", originalPrice="")
+        self.d.command({"action":"read"})
+        saved = self.d.command(settings)
+        self.assertEqual(saved["settings"]["links"][0]["product_id"],"ID1")
+        self.assertFalse(saved["conflicts"])
+        self.bridge.rows[1].update(id="DifferentID")
+        current = self.d.command({"action":"read"})
+        self.assertIn("ID 已变化",current["conflicts"]["1"])
+        self.assertRaises(shop_bridge.CheckFailed, self.d.command,
+                          dict(action="arm",revision=2,read_id=current["read_id"],verified=True,card_epoch=current["card_epoch"]))
+        self.assertFalse(self.bridge.calls)
+        self.assertFalse(self.d.armed)
+
+    def test_starting_price_cannot_be_enabled_as_fixed(self):
+        self.bridge.rows[2].update(priceKind="from")
+        data = self.d.command({"action":"read"})
+        self.assertFalse(data["observed"][1]["canStart"])
+        self.assertIn("起价",data["conflicts"]["2"])
 
     def test_queue_link_variants_short_answer_and_resume(self):
         self.arm()
@@ -462,6 +522,10 @@ def ui_server():
         stack.enter_context(patch.object(store, "DB_PATH", tmp / "fixture.db"))
         stack.enter_context(patch.object(store, "LEGACY_DB", tmp / "absent"))
         seed()
+        clips = scenery.default_folder()
+        (clips / "骑行").mkdir(parents=True)
+        for rel in ("正面演示.mp4", "骑行/背面演示.mov", "骑行/试用2.MP4", "说明.txt"):
+            (clips / rel).touch()
         engine, probe = Mock(), Mock()
         probe.status.return_value = {"engine_reachable": True, "engine_speaking": False, "transport": "virtualcam"}
         p, feed, fake = playout.Playout(engine), collector.FEED, Shop()

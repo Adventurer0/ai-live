@@ -382,6 +382,7 @@ def catalog_version():
 DEFAULT_CONFIG = {
     "avatar_id": "wav2lip256_avatar1",
     "voice_id": "zh-CN-XiaoxiaoNeural",
+    "voice_locked": True,
     "llm": {
         "enabled": False,
         "base_url": "",

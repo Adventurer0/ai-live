@@ -224,6 +224,11 @@ async function run(browser,options){
   await open('models');
   await page.waitForFunction(()=>document.getElementById('llm-model').value==='default');
   await shot('models');
+  assert.ok(await page.isChecked('#voice-locked'));
+  await page.fill('#voice-preview-text','只编辑试听文字，不能改变音色设置。');
+  assert.ok(!await page.isDisabled('#voice-prepare'));
+  await page.uncheck('#voice-locked');
+  assert.ok(await page.isDisabled('#voice-prepare'));
   await page.fill('#llm-model','local-draft');
   await page.fill('#llm-base','https://test.invalid/never-persist');
   await page.click('#app-quit');
@@ -253,6 +258,8 @@ async function run(browser,options){
   assert.equal(await page.inputValue('#tts-key'),'');
   assert.equal(await page.inputValue('#tts-voice'),'test-voice');
   assert.equal(await page.inputValue('#voice-custom'),'test-custom');
+  assert.ok(!await page.isChecked('#voice-locked'));
+  assert.ok(await page.isDisabled('#voice-prepare'));
   assert.ok(!await page.isChecked('#llm-enabled'));
   await open('studio');
   await page.waitForFunction(()=>document.getElementById('script-sku').value==='A11');

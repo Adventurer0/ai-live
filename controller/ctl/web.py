@@ -174,6 +174,19 @@ def _director():
 
 def _resolve(text, ctx, cfg):
     director = _director()
+    if director and not director.armed and director.shelf():
+        parsed = links.parse(text)
+        if parsed:
+            rows = director.shelf()
+            # 未授权切卡时也不能把新货架上的编号当作上一次的套餐。
+            if any(n not in director.bindings or shop_bridge.mismatch(rows.get(n), director.bindings[n])
+                   for n in parsed["numbers"]):
+                return {"action": "silent", "reason": "shelf_mismatch"}
+            result = links.resolve(parsed, director.bindings, ctx, cfg)
+            if result is not None:
+                return result
+        if director.script_warning(ctx.get("active_sku")) and links._PRICE.search(text):
+            return {"action": "silent", "reason": "shelf_mismatch"}
     if director and director.armed:
         if director.phase in ("switching", "returning", "video"):
             return {"action": "silent", "reason": "switch_pending"}
@@ -274,6 +287,8 @@ def answer_comment(payload, *, current=None):
 
     if canceled():
         return discard("source_changed")
+    if source == "wxlive" and STATE.playout.paused:
+        return discard("operator_paused")
     # 固定提问时的商品、资料和舞台版本，延迟返回的模型答案仍须通过原版本门禁。
     card = store.room_card(room)
     if MODE == "live" and not store.card_ready(card, MODE, CARD_MODE):
@@ -936,7 +951,7 @@ def _warm_replies(token):
             if token != feed.active or feed.pending or feed.status()["phase"] != "online":
                 continue
             state = STATE.playout
-            if state.paused or state.estop or state.safe_hold:
+            if state.paused or state.estop or state.safe_hold or state._external_locked():
                 continue
             with store.read_snapshot():
                 key = (_reply_context(), state.voice)
@@ -949,7 +964,7 @@ def _warm_replies(token):
                     retry = 0
                     break
                 if not edge_tts.cached(text, key[1]):
-                    if key != (_reply_context(), state.voice):
+                    if state.paused or state._external_locked() or key != (_reply_context(), state.voice):
                         break
                     edge_tts.synthesize(text, key[1], timeout=12)
         except Exception:
@@ -1183,6 +1198,8 @@ def _playout(payload):
     if action == "resume":
         return 200, STATE.playout.resume()
     if action == "loop_on":
+        if _director() and (issue := _director().script_warning(store.room_card(ROOM).get("sku"))):
+            return 409, {"error": issue}
         if MODE == "live":
             card = store.room_card(ROOM)
             if not store.card_ready(card, MODE, CARD_MODE) or not store.script_ready(card["sku"], MODE):
@@ -1338,6 +1355,8 @@ def _llm_test(_payload=None):
 
 def _tts_save(payload):
     cfg = _apply_model("tts", payload)
+    if STATE and getattr(STATE, "playout", None):
+        STATE.playout.set_voice(STATE.playout.voice, provider_changed=True)
     return 200, {"ok": True, "tts": {**{k: v for k, v in cfg.items() if k != "api_key"},
                                      "api_key_set": bool(cfg.get("api_key"))}}
 
@@ -1354,20 +1373,35 @@ def _voice_select(payload):
         raise ValueError("音色 ID 不合法")
     if vid not in known and not payload.get("custom"):
         raise ValueError("未知音色；如需自定义请勾选 custom")
-    store.config_update({"voice_id": vid})
+    locked = payload.get("voice_locked", store.config().get("voice_locked", True))
+    if type(locked) is not bool:
+        raise ValueError("请选择是否锁定试听音色")
+    store.config_update({"voice_id": vid, "voice_locked": locked})
     try:
         ENGINE_VOICE_FILE.parent.mkdir(parents=True, exist_ok=True)
         ENGINE_VOICE_FILE.write_text(vid, encoding="utf-8")
     except OSError:
         pass
-    STATE.playout.set_voice(vid)
+    STATE.playout.set_voice(vid, locked=locked)
     store.audit("voice.select", "operator", vid)
-    return 200, {"ok": True, "voice_id": vid, "applies": "from next sentence"}
+    return 200, {"ok": True, "voice_id": vid, "voice_locked": locked, "applies": "from next sentence"}
+
+
+def _voice_cache(payload):
+    if payload.get("action") not in ("prepare", "cancel"):
+        raise ValueError("请选择准备或取消讲稿缓存")
+    return STATE.playout.cache_script(cancel=payload.get("action") == "cancel")
 
 
 def _voice_preview(payload):
     text = str(payload.get("text") or "你好，我是数字人主播，现在用这个声音和你说话。")[:120]
-    return STATE.playout.preview(text, store.config())
+    cfg = store.config()
+    requested = payload.get("voice_id")
+    if requested is not None:
+        if not isinstance(requested, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", requested):
+            raise ValueError("音色 ID 不合法")
+        cfg["voice_id"] = requested
+    return STATE.playout.preview(text, cfg)
 
 
 def _avatars_get():
@@ -1489,7 +1523,7 @@ ROUTES_POST = {
     "/v1/avatars/select": _avatar_select, "/v1/engine/restart": _engine_restart,
     "/v1/models/llm/save": _llm_save, "/v1/models/llm/test": _llm_test,
     "/v1/models/tts/save": _tts_save, "/v1/models/tts/test": _tts_test,
-    "/v1/voices/select": _voice_select, "/v1/voices/preview": _voice_preview,
+    "/v1/voices/cache": _voice_cache, "/v1/voices/select": _voice_select, "/v1/voices/preview": _voice_preview,
     "/v1/break-in": _break_in_save,
 }
 
@@ -1526,6 +1560,8 @@ def _run_controller(httpd):
     STATE.scene = scenery.Background(getattr(httpd, "notify_video", None), tag=tag if isinstance(tag, str) else None)
     bridge = shop_bridge.Bridge(collector.FEED, getattr(httpd, "notify_shop", None))
     STATE.shop = showcase.Director(STATE.playout, collector.FEED, STATE.scene, bridge, _shop_reply)
+    if os.environ.get("DIGILIVE_START_PAUSED") == "1":
+        STATE.playout.pause("silent_start")
     STATE.shop.start()
     STATE.playout.start()
     from .headless import HeadlessStage

@@ -90,7 +90,65 @@ namespace DigiLive {
         bool stopped, loading, initialized, replaceBrowser;
         int version;
         string lastState="", liveId="";
-        bool checkingShop;
+        bool checkingShop, onlyShelf;
+        // 由工作台的命令行导出本机参考清单。不读取凭据，不接受外部网址、脚本或切卡参数。
+        public static int ReadShelf(string directory) {
+            var json=new JavaScriptSerializer{MaxJsonLength=512*1024,RecursionLimit=15};
+            string result=null;
+            int status=2;
+            using(var assistant=new ChannelAssistant(directory,SystemIcons.Application,line=>{
+                if(!line.StartsWith("{\"state\":\"cards\"",StringComparison.Ordinal))return;
+                var msg=json.DeserializeObject(line) as IDictionary<string,object>;
+                var data=msg["data"] as IDictionary<string,object>;
+                if(data==null)return;
+                if(data.ContainsKey("error")){
+                    result=json.Serialize(new {error=data["error"]});return;
+                }
+                var rows=data["rows"] as IList;
+                if(rows==null || rows.Count==0 || rows.Count>200)return;
+                var list=new List<Dictionary<string,object>>();
+                int selectable=0, active=0;
+                foreach(var r in rows) {
+                    var row=r as IDictionary<string,object>;
+                    if(row==null || !row.ContainsKey("id") || String.IsNullOrEmpty(row["id"] as string))return;
+                    var copy=new Dictionary<string,object>();
+                    foreach(var k in new[]{"number","id","title","price","priceKind","originalPrice"})
+                        if(row.ContainsKey(k))copy[k]=row[k];
+                    list.Add(copy);
+                    if(row.ContainsKey("canStart") && true.Equals(row["canStart"]))selectable++;
+                    if(row.ContainsKey("active") && true.Equals(row["active"]))active++;
+                }
+                result=json.Serialize(new {format="DigiLive-shelf-1", rows=list, available=selectable, active=active});
+                status=0;
+            }))
+            using(var check=new Timer{Interval=450}){
+                assistant.onlyShelf=true;
+                assistant.ShowInTaskbar=false;
+                assistant.Opacity=0;
+                assistant.Show();assistant.Hide();
+                var started=DateTime.UtcNow;
+                int attempts=0;
+                check.Tick+=(s,e)=>{
+                    bool expired=(DateTime.UtcNow-started).TotalSeconds>25;
+                    if(status==0 || expired || assistant.lastState=="login" || assistant.lastState=="error" ||
+                        (attempts>=5 && !assistant.checkingShop)){
+                        check.Stop();
+                        if(result==null)result=json.Serialize(new {error=assistant.lastState});
+                        assistant.End();
+                        Application.ExitThread();return;
+                    }
+                    if(assistant.lastState!="online" || assistant.checkingShop || assistant.liveId.Length==0)return;
+                    var cmd=new {op="read", live=assistant.liveId, nonce=Guid.NewGuid().ToString("N"),
+                                 until=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()+2000};
+                    attempts++;
+                    assistant.CheckShop(Convert.ToBase64String(Encoding.UTF8.GetBytes(json.Serialize(cmd))));
+                };
+                check.Start();Application.Run();
+            }
+            using(var output=new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false)))
+                output.WriteLine(result);
+            return status;
+        }
         static readonly Lazy<string> ShopScript=new Lazy<string>(() => {
             using(var resource=typeof(ChannelAssistant).Assembly.GetManifestResourceStream("DigiLive.Shop.js"))
             using(var reader=new StreamReader(resource, Encoding.UTF8)) return reader.ReadToEnd().Trim();
@@ -110,7 +168,7 @@ namespace DigiLive {
                    request["live"] as string!=observed || !ChannelMessages.IsAssistant(view.CoreWebView2.Source) ||
                    !new Uri(view.CoreWebView2.Source).AbsolutePath.StartsWith("/platform/live/",StringComparison.Ordinal)) return;
                 var op=request["op"] as string;
-                if(op!="read" && op!="take") return;
+                if(op!="read" && (onlyShelf || op!="take")) return;
                 // 不将场次标识、管道令牌、弹幕或账号数据放入页面。
                 request.Remove("live");request.Remove("nonce");
                 var result=await view.CoreWebView2.ExecuteScriptAsync(ShopScript.Value+"("+codec.Serialize(request)+")");
@@ -265,7 +323,7 @@ namespace DigiLive {
                     }
                     var feed=new JavaScriptSerializer{MaxJsonLength=ChannelMessages.Limit}.DeserializeObject(packet) as IDictionary<string,object>;
                     liveId=feed["live"] as string ?? "";
-                    send(packet);
+                    if(!onlyShelf)send(packet);
                     Set("online","直播消息已接通  ·  "+DateTime.Now.ToString("HH:mm:ss")+"  ·  关闭此窗口后仍在后台接收");
                 }
             } catch(Exception) {

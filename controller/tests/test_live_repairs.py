@@ -60,6 +60,7 @@ class LiveRepairTest(unittest.TestCase):
                 (store, "LEGACY_DB", self.tmp / "none.db"),
                 (edge_tts, "CACHE", self.tmp / "cache"),
                 (edge_tts, "_mem", {}), (web, "ROOM", "rehearsal"),
+                (web, "ENGINE_VOICE_FILE", self.tmp / "voice.txt"),
                 (web, "MODE", "rehearsal"), (web, "CARD_MODE", "mock")):
             self.enterContext(patch.object(module, key, val))
         self.enterContext(patch.object(edge_tts, "synthesize", side_effect=AssertionError("意外联网合成")))
@@ -106,6 +107,7 @@ class LiveRepairTest(unittest.TestCase):
     def test_long_script_preloads_next_segment_and_wraps_once(self):
         texts = self._long_script()
         p = self.p
+        self.engine.mode = "audio"  # 只接收音频的引擎需要先合成首段。
         def while_playing(*args, **kwargs):
             self._warm()
             p._prefetch_once()
@@ -127,6 +129,166 @@ class LiveRepairTest(unittest.TestCase):
         self.assertEqual([c.args[1] for c in self.engine.speak_audio.call_args_list],
                          [b"first"] + [b"cached"] * len(texts))
         self.engine.human.assert_not_called()
+
+    def test_voice_lock_matches_preview_on_cold_script_and_never_uses_windows(self):
+        import subprocess
+        self._long_script()
+        p = self.p
+        self.assertTrue(p.voice_locked)
+        p._prefetch_once()
+        row = p._claim_next()
+        with patch.object(edge_tts, "synthesize", side_effect=subprocess.TimeoutExpired(["hidden"], 4)) as synth, \
+                patch.object(playout.tts, "local_fallback", side_effect=AssertionError("不能换音色")):
+            p._play(row)
+            synth.assert_not_called()
+            self.assertEqual(p._answer_audio("测试问答"), (None, None))
+            synth.assert_called_once()
+        self.engine.speak_audio.assert_not_called()
+        self.engine.human.assert_called_once()
+        self.assertEqual(self.engine.human.call_args.kwargs["voice"], p.voice)
+        self.assertEqual(p.snapshot()["last_voice"]["source"], "engine")
+        self.assertEqual(store.get_utterance(row["id"])["state"], "played")
+        web._voice_preview({})
+        self.assertEqual(self.engine.human.call_args.kwargs["voice"], p.voice)
+
+    def test_standard_preview_uses_selection_without_applying_and_reports_locked_offline(self):
+        self.engine.mode = "audio"
+        self._long_script()
+        previous = self.p.voice
+        other = "zh-CN-YunxiNeural"
+        self.assertNotEqual(previous, other)
+        path = self.tmp / "preview.wav"
+        path.write_bytes(b"preview")
+        with patch.object(edge_tts, "synthesize", return_value=(path, 1)) as make:
+            code, result = web._voice_preview({"voice_id": other, "text": "试听示例"})
+            self.assertEqual((code, result["played"]), (200, True))
+            self.assertEqual(make.call_args.args, ("试听示例", other))
+            self.engine.speak_audio.assert_called_once_with("0", b"preview")
+        self.assertEqual(self.p.voice, previous)
+        self.engine.speak_audio.reset_mock()
+        with patch.object(edge_tts, "synthesize", side_effect=edge_tts.EdgeTTSError("offline")), \
+                patch.object(playout.tts, "local_fallback") as fallback:
+            code, result = web._voice_preview({"voice_id": other})
+            self.assertEqual(code, 409)
+            self.assertIn("音色已锁定", result["error"])
+            fallback.assert_not_called()
+            self.engine.speak_audio.assert_not_called()
+            self.engine.human.assert_not_called()
+
+    def test_standard_audio_locked_outage_keeps_script_position_until_opt_in(self):
+        self.engine.mode = "audio"
+        self._long_script()
+        p = self.p
+        p._prefetch_once()
+        row = p._claim_next()
+        position = store.script_index()
+        with patch.object(edge_tts, "synthesize", side_effect=edge_tts.EdgeTTSError("offline")), \
+                patch.object(playout.tts, "local_fallback", return_value=(b"backup", 1)) as fallback:
+            p._play(row)
+            self.assertTrue(p.paused)
+            self.assertEqual(store.script_index(), position)
+            self.assertEqual(store.get_utterance(row["id"])["reason"], "voice_unavailable")
+            self.assertEqual(p._answer_audio("问答样例"), (None, None))
+            fallback.assert_not_called()
+            self.engine.speak_audio.assert_not_called()
+            self.engine.human.assert_not_called()
+            web._voice_select({"voice_id": p.voice, "voice_locked": False})
+            self.assertEqual(p._answer_audio("问答样例"), (b"backup", 1))
+            fallback.assert_called_once_with("问答样例")
+            self.assertEqual(p._voice_source.name, "windows")
+
+    def test_locked_external_does_not_read_edge_cache_or_change_voice_on_failure(self):
+        p = self.p
+        self._long_script()
+        store.config_update({"tts": {"enabled": True, "voice": "same-as-preview"}})
+        p._prefetch_once()
+        with patch.object(edge_tts, "cached", side_effect=AssertionError("旧缓存")), \
+                patch.object(playout.tts, "synthesize", side_effect=playout.tts.TTSError("offline")), \
+                patch.object(playout.tts, "local_fallback", side_effect=AssertionError("系统声音")):
+            p._warm_once()
+            row = p._claim_next()
+            p._play(row)
+        self.assertTrue(p.paused)
+        self.assertEqual(store.get_utterance(row["id"])["reason"], "voice_unavailable")
+        self.engine.speak_audio.assert_not_called()
+        self.engine.human.assert_not_called()
+
+    def test_voice_lock_can_be_changed_clears_old_prepared_and_persists(self):
+        p = self.p
+        p._prepared["old"] = ("x", b"system audio", 1, "windows", 0)
+        web._voice_select({"voice_id": p.voice, "voice_locked": False})
+        self.assertFalse(p.voice_locked)
+        self.assertFalse(playout.Playout(self.engine).voice_locked)
+        self.assertFalse(p._prepared)
+        web._voice_select({"voice_id": p.voice, "voice_locked": True})
+        self.assertTrue(p.voice_locked)
+        self.assertRaises(ValueError, web._voice_select, {"voice_id": p.voice, "voice_locked": "false"})
+
+    def test_preparation_is_silent_resumes_at_cursor_and_reuses_cached_voice(self):
+        p = self.p
+        texts = self._long_script()
+        store.script_index_set(2)
+        p.pause()
+        before = store.script_index()
+        with patch.object(edge_tts, "cached", side_effect=lambda text, voice: ("already", 1) if text == texts[3] else None), \
+                patch.object(edge_tts, "synthesize", return_value=("stub", 1)) as synth:
+            self.assertEqual(web._voice_cache({"action": "prepare"})[0], 200)
+            deadline = time.monotonic() + 3
+            while p.snapshot()["cache_job"].get("running") and time.monotonic() < deadline:
+                time.sleep(.01)
+            job = p.snapshot()["cache_job"]
+            self.assertEqual((job["running"], job["ready"], job["failed"]), (False, 4, 0))
+            self.assertEqual([c.args for c in synth.call_args_list], [(texts[i], p.voice) for i in (2, 0, 1)])
+        self.assertEqual(before, store.script_index())
+        self.assertTrue(p.paused)
+        self.assertFalse(store.queue_snapshot())
+        self.assertEqual(self.engine.mock_calls, [])
+        store.config_update({"tts": {"enabled": True, "voice": "fixed"}})
+        self.assertEqual(web._voice_cache({"action": "prepare"})[0], 409)
+        with self.assertRaises(ValueError):
+            web._voice_cache({"action": "play"})
+
+    def test_cache_cancel_and_voice_change_cannot_prepare_more_segments(self):
+        self._long_script()
+        p = self.p
+        p.pause()
+        for action in ("cancel", "change"):
+            started, release = threading.Event(), threading.Event()
+            def slow(*a, **kw):
+                started.set()
+                release.wait(2)
+                return "stub", 1
+            with patch.object(edge_tts, "synthesize", side_effect=slow) as synth:
+                self.assertEqual(p.cache_script()[0], 200)
+                self.assertTrue(started.wait(2))
+                job = p._cache_job
+                try:
+                    self.assertEqual(p.cache_script()[0], 409)
+                    if action == "cancel":
+                        self.assertEqual(web._voice_cache({"action": "cancel"})[0], 200)
+                    else:
+                        p.set_voice("different")
+                finally:
+                    release.set()
+                deadline = time.monotonic() + 3
+                while job["running"] and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertFalse(job["running"])
+                self.assertEqual(synth.call_count, 1)
+                self.assertEqual(p.snapshot()["cache_job"], {})
+        self.assertEqual(self.engine.mock_calls, [])
+
+    def test_voice_preview_uses_unsaved_picker_without_activating_it(self):
+        p = self.p
+        choice = "zh-CN-YunxiNeural"
+        old = p.voice
+        self.assertNotEqual(old, choice)
+        self.assertEqual(web._voice_preview({"text":"测试文本", "voice_id":choice})[0], 200)
+        self.assertEqual(self.engine.human.call_args.kwargs["voice"], choice)
+        self.assertEqual(p.voice, old)
+        self.assertEqual(store.config()["voice_id"], old)
+        with self.assertRaises(ValueError):
+            web._voice_preview({"voice_id":"bad/voice"})
 
     def test_long_script_resumes_next_only_after_segment_started(self):
         texts = self._long_script()

@@ -654,3 +654,72 @@ body:has(#sec-studio:not([hidden]) #imp-content:not([hidden])) #toast {
 .standard-steps li::marker {color:var(--accent)}
 body[data-output] .sh-modes {grid-template-columns:1fr}
 @media (max-width:600px) { .standard-intro {align-items:flex-start;gap:10px;padding:14px;flex-direction:column} }
+
+.voice-guard { display:flex; align-items:center; justify-content:space-between; gap:12px 22px; flex-wrap:wrap; padding:16px; margin-top:16px; background:#131e24; border:1px solid #2e4449; border-radius:12px }
+.voice-guard>div:first-child { flex:1 1 300px }
+.voice-guard .voice-guard-switch { display:flex; gap:9px; align-items:center; font-size:15px; color:var(--ink); font-weight:600; margin:0 }
+.voice-guard .voice-guard-switch input { margin:0; width:17px; height:17px; accent-color:var(--accent) }
+.voice-guard p { margin:6px 0 0; font-size:13px; line-height:1.6; overflow-wrap:anywhere }
+.voice-prepare { max-width:100% }
+#voice-route { color:var(--accent) }
+#voice-route.using-backup { color:#ffc09c }
+
+/* 货架只读信息和本机编辑区并排，长 ID、价格、文件名均保持可见。 */
+#sh-warning { color:#ffcfad; background:#372922; padding:12px 15px; border:1px solid #714531; border-radius:10px; margin-bottom:16px; line-height:1.65; overflow-wrap:anywhere }
+.sh-reference { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:8px 0 12px }
+.sh-reference .hint { flex:1 1 200px; min-width:0; overflow-wrap:anywhere }
+.sh-reference.is-offline { padding:10px 12px; border-radius:8px; background:#372922 }
+.sh-reference.is-offline .hint { color:#ffcfad }
+#sh .sh-reference button { font-size:12px; padding:6px 10px }
+#sh-shelf-panel { padding-bottom:14px; margin-bottom:18px; border-bottom:1px solid var(--line) }
+#sh-shelf-count { font-size:12px; font-weight:400; color:var(--muted); padding-left:8px }
+#sh-shelf { border:1px solid var(--line); border-radius:12px; overflow:auto; max-height:55vh; background:#12191f; scrollbar-gutter:stable }
+.shelf-row { display:grid; grid-template-columns:54px minmax(195px,1.3fr) minmax(200px,1fr) 102px; gap:14px; padding:14px 12px; align-items:center; border-left:3px solid transparent }
+.shelf-row+.shelf-row { border-top:1px solid var(--line) }
+.shelf-row.is-conflict { border-left-color:#f5a56f; background:#2c2320 }
+.shelf-row.is-bound { border-left-color:var(--accent) }
+.shelf-no,.shelf-options { text-align:center }
+.shelf-no b { display:block; font-size:20px; font-variant-numeric:tabular-nums; color:var(--ink) }
+.shelf-row small,.shelf-name del { display:block; font-size:12px; margin:4px 0; color:var(--muted); overflow-wrap:anywhere }
+.shelf-name { min-width:0; font-size:14px; line-height:1.45; overflow-wrap:anywhere }
+.shelf-name strong { font-weight:550 }
+.shelf-name span,.shelf-row.is-bound .shelf-options small { color:var(--accent); font-weight:600 }
+.shelf-name del { display:inline }
+.shelf-row.is-conflict .shelf-options small { color:#ffbd92 }
+.shelf-pair { min-width:0; display:grid; gap:6px }
+#sh .shelf-pair label,.clip-picker label { margin:0 }
+#sh .shelf-pair label { display:grid; grid-template-columns:62px minmax(0,1fr); align-items:center; color:var(--muted); font-size:12px }
+#sh .shelf-pair select,#sh .clip-picker select,#sh-clip-search { width:100%; min-width:0; height:36px; font-size:13px; padding:5px 8px; margin:0 }
+.shelf-options button,.clip-picker button,.shelf-options a { font-size:12px; padding:6px 8px; margin:2px 0 }
+.shelf-options button { width:100% }
+.shelf-options a { display:inline-block; color:var(--accent) }
+.clip-picker { background:#131b22; margin:18px 0; padding:16px; border-radius:12px; border:1px solid var(--line) }
+#sh .clip-picker #sh-clip-sku { max-width:240px }
+.clip-columns { display:grid;grid-template-columns:repeat(2,minmax(0,1fr)); gap:22px }
+.clip-head,#sh-clip-order>div { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; margin-bottom:8px }
+.clip-head strong { font-size:13px }
+#sh-clip-available,#sh-clip-order { max-height:252px; overflow:auto; padding-right:5px }
+#sh-clip-available label,#sh-clip-order>div { border-bottom:1px solid var(--line); color:var(--ink); padding:8px 0; font-size:13px; margin:0; overflow-wrap:anywhere }
+#sh-clip-available label { display:flex; gap:10px; align-items:center; cursor:pointer }
+#sh-clip-available input { accent-color:var(--accent); width:16px; height:16px; flex-shrink:0; margin:0 }
+#sh-clip-order span { flex:1; min-width:80px }
+#sh-clip-order b { margin-right:8px; color:var(--accent) }
+#sh-clip-order button+button { margin-left:4px }
+@media (max-width:1150px) {
+ .shelf-row { grid-template-columns:42px minmax(0,1fr) 98px;gap:7px 12px }
+ .shelf-no,.shelf-options { grid-row:1 / 3 }
+ .shelf-no { grid-column:1 }
+ .shelf-options { grid-column:3 }
+ .shelf-pair,.shelf-name { grid-column:2 }
+}
+@media (max-width:740px) {
+ .shelf-row { grid-template-columns:38px minmax(0,1fr);padding:12px 9px }
+ .shelf-options { grid-column:1/-1; grid-row:auto; display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:flex-end }
+ .shelf-options button { width:auto }
+ .shelf-no { grid-row:1 }
+ .shelf-pair { grid-column:1/-1 }
+ .clip-picker { padding:10px }
+ .clip-columns { grid-template-columns:minmax(0,1fr);gap:14px }
+ #sh-shelf { max-height:60vh }
+ #sh-shelf-count { padding:0; display:block; margin-top:5px }
+}

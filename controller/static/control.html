@@ -145,6 +145,7 @@
         <button id="sh-disable" class="danger" hidden>停播并转人工</button>
       </div>
       <div id="sh-alert" role="status" hidden></div>
+      <div id="sh-warning" role="status" hidden></div>
       <div class="sh-tabs" aria-label="点播配置">
         <button data-sh-tab="links" aria-pressed="true">链接与报价</button>
         <button data-sh-tab="talks" aria-pressed="false">共用短讲</button>
@@ -153,8 +154,24 @@
       </div>
       <fieldset id="sh-edit" disabled>
         <div id="sh-links">
+          <div id="sh-shelf-panel">
+            <div class="sh-bar">
+              <div><h3><span id="sh-shelf-title">本场货架</span> <small id="sh-shelf-count"></small></h3>
+                <p class="hint">按平台商品 ID 手动匹配。先选本机商品，再核对报价。保存后仍需单独授权才能自动切卡。</p>
+              </div>
+              <button type="button" id="sh-sync-list" data-icon="refresh">读取本场货架</button>
+            </div>
+            <div id="sh-reference" class="sh-reference">
+              <span id="sh-file-note" class="hint" role="status"></span>
+              <input id="sh-ref-file" type="file" accept=".json,application/json" hidden>
+              <button type="button" class="small" id="sh-ref-open">载入离线清单</button>
+              <button type="button" class="small" id="sh-ref-clear" hidden>关闭参考</button>
+              <button type="button" class="small" id="sh-ref-save" hidden>导出参考清单</button>
+            </div>
+            <div id="sh-shelf" hidden></div>
+          </div>
           <div class="sh-bar">
-            <div><h3>绑定微信小店链接</h3><p class="hint">同款可绑定多个链接。每个链接单独报价，共用短讲和背景。</p></div>
+            <div><h3>已配置链接与报价</h3><p class="hint">同款可绑定多个链接。每个链接单独报价，共用短讲和背景。</p></div>
             <button id="sh-add" data-icon="plus">添加链接</button>
           </div>
           <div class="sh-line sh-legend"><span>链接号</span><span>本机商品</span><span>商品资料中的报价</span><span></span></div>
@@ -184,6 +201,22 @@
             <button id="sh-folder-btn">选择文件夹</button>
           </div>
           <p class="hint">可用「示例行李箱_01.mp4」「示例行李箱_02.mp4」，也可放进「示例行李箱」同名子文件夹。横屏视频将居中裁成竖屏。</p>
+          <div class="clip-picker">
+            <div class="sh-bar"><div><h3>商品轮播列表</h3><p class="hint" id="sh-clip-state"></p></div>
+              <select id="sh-clip-sku" aria-label="轮播对应商品"></select></div>
+            <div class="clip-columns">
+              <div>
+                <div class="clip-head"><strong>素材库</strong><button type="button" id="sh-clip-list">读取视频</button></div>
+                <input type="search" id="sh-clip-search" placeholder="搜索文件名" aria-label="搜索轮播素材">
+                <div id="sh-clip-available"></div>
+              </div>
+              <div>
+                <div class="clip-head"><strong>静音循环 · 播放顺序</strong><button type="button" id="sh-auto-clips">恢复按名称匹配</button></div>
+                <div id="sh-clip-order"></div>
+              </div>
+            </div>
+            <p class="hint">勾选任意文件加入右侧，按箭头调整顺序。同一商品的链接共用轮播。更换目录会清空手选列表，保存前请核对。</p>
+          </div>
           <div class="sh-modes">
             <label><input type="radio" name="sh-mode" value="window" checked><span><strong>伴侣抠像</strong><small>在伴侣添加窗口采集「DigiLive 商品背景」，放在数字人下方。保持窗口打开。</small></span></label>
             <label><input type="radio" name="sh-mode" value="mix"><span><strong>工作台合成</strong><small>通过 OBS Virtual Camera 输出整幅竖屏。请在伴侣关闭该摄像头的抠像，并隐藏原背景层。</small></span></label>
@@ -204,7 +237,7 @@
       </fieldset>
       <div id="sh-check" hidden>
         <div class="sh-bar">
-          <div><h3>读取本场商品</h3><p class="hint">在已登录的内置助手展开商品列表，先手动讲解主商品，再读取并核对。</p></div>
+          <div><h3>读取本场商品</h3><p class="hint">只读货架无需讲解。启用切卡之前，请在助手中手动讲解主商品，再重新读取核对。</p></div>
           <button id="sh-read" data-icon="refresh">读取助手列表</button>
         </div>
         <div id="sh-remedy" hidden>
@@ -636,6 +669,17 @@
         <button id="btn-voice-preview">试听并暂停排播</button>
       </div>
     </div>
+    <div class="voice-guard">
+      <div>
+        <label class="voice-guard-switch"><input type="checkbox" id="voice-locked" checked>锁定试听音色</label>
+        <p class="hint" id="voice-guard-tip">点击「应用音色」保存。锁定后讲解和回答沿用试听音色。需要 Windows 备用音色时，请取消锁定并应用。</p>
+        <p id="voice-route" role="status"></p>
+      </div>
+      <div class="voice-prepare">
+        <button type="button" id="voice-prepare">提前准备本商品讲稿</button>
+        <p class="hint" id="voice-cache-tip">使用当前已应用的在线音色，逐段准备，仅缓存不播放。</p>
+      </div>
+    </div>
     <p id="voice-msg" class="hint"></p>
 
     </div>
@@ -698,7 +742,7 @@
         <span id="tts-msg" class="hint"></span>
       </div>
     </div>
-    <p class="hint">弹幕回答优先调用 Edge 在线语音。失败后依次尝试已启用的外部 TTS、本机中文音色和引擎合成。试听优先使用已启用的外部 TTS。</p>
+    <p class="hint">开启外部语音合成并锁定音色后，试听、讲稿和回答均使用上方外部服务。关闭锁定才允许网络超时时换用其他音色。</p>
     </div>
   </section>
 

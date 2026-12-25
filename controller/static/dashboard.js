@@ -128,6 +128,8 @@ const Studio = (() => {
     no_field:'需进一步核实', component_missing:'缺少部件资料', grounded:'已匹配商品资料',
     guide_price:'引导查看价格', guide_stock:'引导查看库存或发货信息', need_model:'需要确认型号',
     model_unverified:'回复与已核准资料不符', script_unapproved:'讲稿未核对或已过期',
+    operator_paused:'排播已暂停，跳过这条弹幕', shelf_mismatch:'本场商品或价格与绑定不符，请先核对货架',
+    voice_unavailable:'所选音色暂时不可用，未更换声音',
   };
   function reason(item) {
     const code = item.playback_reason || item.reason || '';
@@ -225,7 +227,10 @@ const Studio = (() => {
     const voice = s.config.voice_id || '';
     const known = {Xiaoxiao:'晓晓',Xiaoyi:'晓伊',Xiaobei:'晓北',Xiaoni:'晓妮',Yunxi:'云希',Yunjian:'云健',Yunxia:'云夏',Yunyang:'云扬'};
     const label = known[voice.replace(/^zh-CN-|Neural$/g,'')] || voice || '默认音色';
-    update('voice-line',icon('mic') + esc(label));
+    const lastVoice=p.last_voice||{};
+    const shown=lastVoice.source==='windows'?'Windows 备用音色':lastVoice.source==='external'?lastVoice.voice:label;
+    update('voice-line',icon('mic') + esc(shown)+(p.voice_locked?' · 已锁定':''));
+    $('voice-line').title=lastVoice.source ? '上次提交 '+lastVoice.voice : '尚未播报，点击查看音色设置';
     $('loop-state').textContent = v.onBreak ? '答完续播' : p.loop ? '循环已开启' : '循环已关闭';
     const avatar = $('current-avatar'), id = s.config.avatar_id;
     if (id !== avatar.dataset.aid) {

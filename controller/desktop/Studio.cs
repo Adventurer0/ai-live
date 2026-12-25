@@ -50,7 +50,7 @@ namespace DigiLive {
         static readonly bool Standard=Installed && File.Exists(Path.Combine(HomeDir,"DigiLive.standard"));
         static bool useExternal;
         static readonly string WorkEvent=Standard ? @"Local\DigiLive.Standard.8030" : Installed ? @"Local\DigiLive.Installed.8030" : @"Local\DigiLive.Workspace.8030";
-        readonly string profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        static readonly string profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "DigiLive",Standard ? "Studio-Standard" : Installed ? "Studio-Installed" : "Studio");
         readonly string root, python;
         readonly WebView2 view = new WebView2();
@@ -92,6 +92,11 @@ namespace DigiLive {
         [STAThread] static void Main(string[] args) {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            if(args.Length==1 && args[0]=="--read-shelf") {
+                // 只读检查只使用工作台自己的助手，无引擎、无播报、无操作员命令管道。
+                Environment.ExitCode=ChannelAssistant.ReadShelf(profile);
+                return;
+            }
             if(Installed) {
                 if(args.Length==1 && (args[0]=="--stop" || args[0]=="--tray")) {
                     string name=WorkEvent+(args[0]=="--stop" ? ".Stop" : ".Hide");

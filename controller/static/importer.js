@@ -91,9 +91,10 @@ const ScriptImporter = (() => {
     expand(true);
     el('complete').hidden=true;
     render();
+    // 同步给出初始焦点。等到下一帧再聚焦会抢走用户刚选中的商品名或编号输入框。
+    if(!isBusy()) el(preview?'body':'source').focus({preventScroll:true});
     requestAnimationFrame(()=>{
-      el('panel').scrollIntoView({block:'start'});
-      if(!isBusy()) el(preview?'body':'source').focus({preventScroll:true});
+      if(opened) el('panel').scrollIntoView({block:'start'});
     });
   }
   function sync(cat) {

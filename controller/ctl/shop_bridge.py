@@ -13,6 +13,7 @@ ERRORS = {
     "page": "请在内置助手打开本场直播管理，确认商品列表可见",
     "unavailable": "未读到可核对的商品行和讲解控件，请在助手展开本场商品列表，或转人工切卡",
     "ambiguous": "商品行重复或讲解状态不唯一，请人工核对",
+    "incomplete": "已找到商品区域，但编号、名称或 ID 不完整。请展开本场货架后重新读取",
     "changed": "本场商品、顺序或讲解卡已变化，请重新读取并核对",
     "blocked": "目标讲解按钮不可用或有弹窗，请人工核对",
 }
@@ -44,17 +45,48 @@ def normalize(rows):
             raise CheckFailed(ERRORS["ambiguous"])
         keys.add(identity)
         result[no] = {k: row[k] for k in ("number", "title", "id", "price", "active", "canStart")}
+        if "priceKind" in row:
+            kind, other = row["priceKind"], row.get("originalPrice", "")
+            if (kind not in ("fixed", "promotion", "from", "unknown") or not key
+                    or not isinstance(other, str) or not re.fullmatch(r"(?:\d{1,9}(?:\.\d{1,2})?)?", other)
+                    or (other and (kind != "promotion" or not price or Decimal(other) <= Decimal(price)))
+                    or (kind != "unknown" and not price)):
+                raise CheckFailed(ERRORS["ambiguous"])
+            result[no].update(priceKind=kind, originalPrice=other)
+            if kind in ("from", "unknown"):
+                result[no]["canStart"] = False
     if sum(row["active"] for row in result.values()) > 1:
         raise CheckFailed(ERRORS["ambiguous"])
     return dict(sorted(result.items()))
 
 
 def fingerprint(rows):
-    return [{k: row[k] for k in ("number", "id", "title", "price")} for row in rows.values()]
+    return [{k: row[k] for k in ("number", "id", "title", "price", "priceKind", "originalPrice") if k in row}
+            for row in rows.values()]
 
 
 def active(rows):
     return next((n for n, r in rows.items() if r["active"]), None)
+
+
+def mismatch(row, link):
+    n = link["number"]
+    if not row:
+        return f"{n} 号不在本场货架"
+    key = link.get("product_id")
+    if key and key != row["id"]:
+        return f"{n} 号商品 ID 已变化，请重新绑定"
+    if row.get("priceKind") == "from":
+        return f"{n} 号为起价，请人工核对具体规格，不能按固定价点播"
+    if row.get("priceKind") == "unknown":
+        return f"{n} 号没有唯一可核实的价格，请人工核对"
+    if row["price"]:
+        match = links._MONEY.search(link["quote"])
+        if not match or Decimal(match[0].rstrip("元 ")) != Decimal(row["price"]):
+            return f"{n} 号助手显示价格与绑定报价不一致，请核对后再启用"
+    if row.get("priceKind") and not key:
+        return f"{n} 号尚未绑定本场商品 ID，请选择并确认对应的商品"
+    return ""
 
 
 def check_map(rows, bindings):
@@ -62,12 +94,10 @@ def check_map(rows, bindings):
         raise CheckFailed("请先在助手将已绑定的一款设为讲解中，作为点播后返回的商品")
     for no, link in bindings.items():
         row = rows.get(no)
-        if not row or not (row["active"] or row["canStart"]):
+        if issue := mismatch(row, link):
+            raise CheckFailed(issue)
+        if not (row["active"] or row["canStart"]):
             raise CheckFailed(f"没有找到 {no} 号的可用讲解控件，请核对本场商品列表")
-        if row["price"]:
-            match = links._MONEY.search(link["quote"])
-            if not match or Decimal(match[0].rstrip("元 ")) != Decimal(row["price"]):
-                raise CheckFailed(f"{no} 号助手显示价格与绑定报价不一致，请核对后再启用")
 
 
 def card_id(row):

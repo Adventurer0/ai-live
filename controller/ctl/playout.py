@@ -61,6 +61,10 @@ class Playout:
         self.mode, self.card_mode = mode, card_mode
         self._preview_session = None
         self.voice = voice
+        self.voice_locked = store.config().get("voice_locked", True) is not False
+        self._voice_epoch = 0
+        self._voice_source = threading.local()
+        self._cache_job, self.last_voice = {}, {}
         self.paused = False
         self.estop = False
         self.safe_hold = False
@@ -69,6 +73,7 @@ class Playout:
         # 点播期间保留操作员的循环选择，只临时阻止长稿填队和预取。
         self.spotlight = False
         self.shop_ready = None
+        self.shelf_warning = None
         # 连播模式：一次把当前 SKU 的整组讲解稿拼成一段提交，避免逐段 TTS 之间的停顿。
         # 设为 0/false 可退回逐段模式（评论可在段间插话）。
         self.continuous = os.environ.get("CTL_CONTINUOUS_SCRIPTS", "1").lower() not in ("0", "false", "no")
@@ -95,17 +100,86 @@ class Playout:
         self._resume_loop_after_answer = False  # 弹幕打断期间记住“答完要恢复循环”
         self._sync()
 
-    def set_voice(self, voice):
-        """切换实时 TTS 音色；正在播的句子不变，下一句起生效。"""
+    def set_voice(self, voice, *, locked=None, provider_changed=False):
+        """同一轮试听、讲解、问答共用一套配置。变更时丢弃未提交的旧音频。"""
         voice = str(voice or "").strip()
         if not voice:
             raise ValueError("音色不能为空")
         with self._submit_lock:
-            if voice != self.voice:
+            lock = self.voice_locked if locked is None else locked
+            if voice != self.voice or lock != self.voice_locked or provider_changed:
                 self._next_wav = None
                 self._prepared.clear()
-            self.voice = voice
+                self._voice_retry = ("", 0.0)
+                self._voice_epoch += 1
+                self._cache_job = {}
+                self.last_voice = {}
+            self.voice, self.voice_locked = voice, lock
             return self.voice
+
+    def _external_locked(self):
+        return self.voice_locked and (store.config().get("tts") or {}).get("enabled") is True
+
+    def _prepare_list(self, sku):
+        texts = self._segments.get(sku)
+        if texts:
+            cursor = store.script_index() % len(texts)
+            return list(texts[cursor:] + texts[:cursor])
+        parts = [s["text"] for s in self._scripts if s["sku"] == sku and s["text"].strip()]
+        if self.continuous and len(parts) > 1:
+            return [self._batch_text({"sku": sku})]
+        return parts
+
+    def cache_script(self, cancel=False):
+        """只生成已选择的本机讲稿缓存，不进排播队列，不访问舞台。"""
+        with self._submit_lock:
+            if cancel:
+                self._cache_job = {}
+                return 200, {"ok": True, "stopped": True}
+            if self._cache_job.get("running"):
+                return 409, {"error": "正在准备讲稿，请等待或取消"}
+            if self._external_locked():
+                return 409, {"error": "已锁定外部合成服务，不会将讲稿发送给其他服务"}
+            if self.estop or self.safe_hold or self._stop.is_set():
+                return 409, {"error": "当前已停止，请先核对排播状态"}
+            card = store.room_card(self.room_id)
+            sku = card.get("sku")
+            texts = list(dict.fromkeys(self._prepare_list(sku)))
+            if not texts or not store.script_ready(sku, self.mode):
+                return 409, {"error": "请先选择有可用讲稿的商品"}
+            version = store.catalog_version()
+            voice = self.voice
+            job = self._cache_job = dict(running=True, sku=sku, voice=voice, total=len(texts),
+                                         ready=0, failed=0, status="正在准备")
+            epoch = self._estop_count
+
+        def valid():
+            return (not self._stop.is_set() and self._cache_job is job and self._estop_count == epoch
+                    and not self.estop and not self.safe_hold and store.catalog_version() == version
+                    and store.room_card(self.room_id).get("sku") == sku and not self._external_locked())
+
+        def work():
+            try:
+                for text in texts:
+                    if not valid():
+                        job["status"] = "商品或排播状态有变，已停止准备"
+                        return
+                    try:
+                        if not edge_tts.cached(text, voice):
+                            edge_tts.synthesize(text, voice, timeout=35)
+                        job["ready"] += 1
+                    except (OSError, subprocess.TimeoutExpired, edge_tts.EdgeTTSError):
+                        job["failed"] += 1
+                        if job["failed"] >= 3:
+                            job["status"] = "网络不稳定，稍后可继续准备"
+                            return
+                job["status"] = "已准备完成" if not job["failed"] else "部分未就绪，稍后可继续准备"
+            except Exception:
+                job["status"] = "讲稿准备中断，请重试"
+            finally:
+                job["running"] = False
+        threading.Thread(target=work, name="script-cache", daemon=True).start()
+        return 200, {"ok": True, "job": dict(job)}
 
     @contextmanager
     def preparing_answer(self, soft):
@@ -220,6 +294,7 @@ class Playout:
 
     def stop(self):
         self._stop.set()
+        self._interrupted.set()
         self._prefetch_stop.set()
         self._wake.set()
 
@@ -396,7 +471,9 @@ class Playout:
         if not external and getattr(self.engine, "mode", None) == "audio":
             wav, _duration = self._answer_audio(text, cfg.get("voice_id") or self.voice)
             if not wav:
-                return 409, {"error": "未生成试听语音，请检查网络或 Windows 中文语音。"}
+                reason = ("试听音色已锁定，请检查网络后重试。需要使用 Windows 备用音色时，请先取消锁定并应用音色。"
+                          if self.voice_locked else "未生成试听语音，请检查网络或 Windows 中文语音。")
+                return 409, {"error": reason}
             audio = {"wav": wav, "bytes": len(wav)}
             external = True
         info = {"ok": True, "provider": "tts" if external else "engine", "played": False,
@@ -443,6 +520,8 @@ class Playout:
                 "resume_after_answer": self._resume_loop_after_answer,
                 "continuous": self.continuous, "scripts": len(self._scripts),
                 "prefetch_alive": self._prefetch.is_alive(),
+                "voice_locked": self.voice_locked, "last_voice": dict(self.last_voice),
+                "cache_job": dict(self._cache_job),
                 "preload_ready": bool(self._next_wav),
                 "preload_seconds": round((self._next_wav or {}).get("duration", 0.0), 2)}
 
@@ -452,6 +531,7 @@ class Playout:
 
     def _can_fill(self, card):
         return (self._card_ready(card) and store.script_ready(card["sku"], self.mode)
+                and not (self.shelf_warning and self.shelf_warning(card.get("sku")))
                 and (card.get("confirmation_kind") != "assistant" or self.shop_ready and self.shop_ready(card)))
 
     def gate(self, utt):
@@ -478,6 +558,9 @@ class Playout:
             return False, "card_not_confirmed"
         if card.get("confirmation_kind") == "assistant" and not (self.shop_ready and self.shop_ready(card)):
             return False, "shop_not_verified"
+        if (utt["kind"] in ("script", "script_batch") and self.shelf_warning
+                and self.shelf_warning(card.get("sku"))):
+            return False, "shelf_mismatch"
         if utt["kind"] == "spot":
             if (not self.spotlight or card.get("confirmation_kind") != "assistant"
                     or utt.get("sku") != card["sku"] or not store.script_ready(card["sku"], "live")):
@@ -609,7 +692,7 @@ class Playout:
     def _preload_key(self, text, card, stage):
         return (text.strip(), self.voice, self.room_id, card.get("sku"), card.get("card_epoch"),
                 store.catalog_version(), stage.get("sessionid"), stage.get("session_epoch"),
-                stage.get("lease_id"), self._estop_count)
+                stage.get("lease_id"), self._estop_count, self._voice_epoch)
 
     def _warm_once(self):
         """回答期间也保留匹配的预合成。仅在商品、稿件、声音、舞台全部匹配时复用。"""
@@ -617,7 +700,7 @@ class Playout:
             if self.spotlight or not self.continuous or not (self.loop or self._resume_loop_after_answer):
                 return
             self._sync()
-            if self.paused or store.switch_active(self.room_id):
+            if self.paused or self._external_locked() or store.switch_active(self.room_id):
                 return
             card = store.room_card(self.room_id)
             stage = store.stage_get()
@@ -638,7 +721,7 @@ class Playout:
         try:
             path, duration = edge_tts.synthesize(text, voice)
         except (edge_tts.EdgeTTSError, OSError, subprocess.TimeoutExpired) as e:
-            self.last_error = f"preload: {e}"
+            self.last_error = "下一段预生成未完成，将按当前音色策略处理"
             return
         with self._submit_lock:
             card = store.room_card(self.room_id)
@@ -667,18 +750,22 @@ class Playout:
     def enqueue_ready(self, enqueue, text, run_epoch):
         """合成期间继续讲解。只有有效回答入队后才打断，避免等模型、合成时冷场。"""
         with self._submit_lock:
-            voice = self.voice
+            voice, revision = self.voice, self._voice_epoch
             if self._sync()["run_epoch"] != run_epoch or self.paused:
                 return enqueue()
+        self._voice_source.name = "edge"
         audio, duration = self._answer_audio(text)
         with self._submit_lock:
+            if (revision == self._voice_epoch and audio is None and
+                    (self._external_locked() or getattr(self.engine, "mode", "") == "audio")):
+                return None
             row = enqueue()
             if row is None:
                 return None
             valid, _ = self.gate(row)
             if valid and not self.paused:
-                if voice == self.voice:
-                    self._prepared[row["id"]] = (voice, audio, duration)
+                if voice == self.voice and revision == self._voice_epoch:
+                    self._prepared[row["id"]] = (voice, audio, duration, self._voice_source.name, revision)
                 self.break_in_for_answer(soft=False)
             self._wake.set()
             return row
@@ -737,16 +824,27 @@ class Playout:
     def _answer_audio(self, text, override_voice=None):
         """在提交锁外准备回答。缓存未命中时可能联网，急停不能排在合成之后。"""
         voice = override_voice or self.voice
+        self._voice_source.name = "edge"
+        if self._external_locked():
+            try:
+                self._voice_source.name = "external"
+                audio = realtime.VOICE.call(tts.synthesize, store.config()["tts"], text, timeout=10)
+                return audio["wav"], None
+            except (tts.TTSError, OSError, subprocess.TimeoutExpired) as exc:
+                self.last_error = "锁定的外部语音不可用，未切换其他声音"
+                store.audit("tts.locked_unavailable", "system", type(exc).__name__)
+                return None, None
         previous, retry_at = self._voice_retry
         try:
             # 网络短暂不可用时仍首选对应音色的成品。只有备用语音本身可用才跳过重试。
-            if previous == voice and time.monotonic() < retry_at:
+            if not self.voice_locked and previous == voice and time.monotonic() < retry_at:
                 hit = edge_tts.cached(text, voice)
                 if hit:
                     return Path(hit[0]).read_bytes(), hit[1]
                 if not (store.config().get("tts") or {}).get("enabled"):
                     backup = tts.local_fallback(text)
                     if backup:
+                        self._voice_source.name = "windows"
                         store.audit("tts.local_fallback", "system", "Windows zh-CN")
                         return backup
             timeout = 2.5 if text.startswith("现在是北京时间") else 4
@@ -756,15 +854,25 @@ class Playout:
             # TimeoutExpired 的原文包含进程参数和回答，不能抄进日志。
             self.last_error = "Edge 语音准备超时" if isinstance(e, subprocess.TimeoutExpired) else "Edge 语音准备失败"
             store.audit("edge_tts.fallback", "system", type(e).__name__)
+        if self.voice_locked:
+            self._voice_source.name = "engine"
+            # 桌面版的 /human 正是试听调用。锁定时不准进入系统女声或另一家服务。
+            if getattr(self.engine, "mode", "") == "audio":
+                self.last_error = "当前音色暂时不可用，已阻止切换系统音色"
+            else:
+                self.last_error = "预合成未完成，已改用同音色的试听通道"
+            return None, None
         cfg = store.config().get("tts") or {}
         if cfg.get("enabled"):
             try:
+                self._voice_source.name = "external"
                 return realtime.VOICE.call(tts.synthesize, cfg, text, timeout=4)["wav"], None
             except (tts.TTSError, OSError, subprocess.TimeoutExpired) as e:
                 self.last_error = "备用语音服务未就绪"
                 store.audit("tts.fallback", "system", type(e).__name__)
         backup = tts.local_fallback(text)
         if backup:
+            self._voice_source.name = "windows"
             self._voice_retry = (voice, time.monotonic() + 25)
             store.audit("tts.local_fallback", "system", "Windows zh-CN")
             return backup
@@ -804,20 +912,28 @@ class Playout:
             self.last_error = str(e)
             return
         script = utt["kind"] in ("script", "script_batch")
-        voice = self.voice
-        if script:
+        voice, revision = self.voice, self._voice_epoch
+        self._voice_source.name = "cache"
+        external = self._external_locked()
+        if script and external:
+            audio, duration = self._answer_audio(utt["text"])
+        elif script:
             audio, duration = self._script_audio(utt, stage)
             if audio is None and (utt.get("sku") in self._segments or getattr(self.engine, "mode", None) == "audio"):
-                audio, duration = self._answer_audio(utt["text"])
-        elif prepared and prepared[0] == voice:
-            _, audio, duration = prepared
+                # 已锁定的本机直播首段直接走试听通道，避免先等一次问答超时再从头合成。
+                if self.voice_locked and getattr(self.engine, "mode", "") != "audio":
+                    self._voice_source.name = "engine"
+                else:
+                    audio, duration = self._answer_audio(utt["text"])
+        elif prepared and prepared[0] == voice and prepared[4] == revision:
+            _, audio, duration, self._voice_source.name, _ = prepared
         else:
             audio, duration = self._answer_audio(utt["text"])
 
         # 上传互斥只约束正常提交和试听。急停不会等 HTTP 返回。
         with self._send_lock:
             with self._submit_lock:
-                if self._estop_count != estop_count:
+                if self._stop.is_set() or self._estop_count != estop_count:
                     store.utterance_state(utt["id"], "canceled", "estop")
                     return
                 row = store.get_utterance(utt["id"])
@@ -835,9 +951,14 @@ class Playout:
                     store.utterance_state(utt["id"], "canceled", reason)
                     store.audit("utterance.canceled", "system", f"{utt['id'][:8]} {reason}")
                     return
-                if self.paused or voice != self.voice:
+                if self.paused or voice != self.voice or revision != self._voice_epoch:
                     store.utterance_state(utt["id"], "queued")
                     self._wake.set()
+                    return
+                if audio is None and (external or getattr(self.engine, "mode", "") == "audio"):
+                    store.utterance_state(utt["id"], "canceled", "voice_unavailable")
+                    if script:
+                        self.pause("voice_unavailable")
                     return
                 self._preview_session = None
                 self._interrupted.clear()
@@ -873,8 +994,14 @@ class Playout:
             if canceled:
                 self._interrupt_session(sid)
                 return
+            source = self._voice_source.name if used_tts else "engine"
+            actual = {"windows": "Windows 中文系统音色", "external": (store.config().get("tts") or {}).get("voice")}.get(source, voice)
+            self.last_voice = dict(source=source, voice=actual, kind=utt["kind"])
+            if source in ("engine", "edge", "cache", "external"):
+                self.last_error = ""
+            store.audit("playout.voice", "system", source + " " + (voice if source in ("engine", "edge", "cache") else ""))
             if used_tts and duration is not None:
-                action = "playout.preload_play" if script else "playout.edge_tts"
+                action = "playout.preload_play" if source == "cache" else "playout." + source + "_tts"
                 store.audit(action, "system", f"{duration:.1f}s")
         # 轮询不占提交锁。每次写回前与硬打断互斥，取消后绝不能再标记为
         # playing / played，也不能因正在等待起播而误触发 no_start 安全保持。

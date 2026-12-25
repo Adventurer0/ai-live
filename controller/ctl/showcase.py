@@ -37,13 +37,14 @@ class Director:
         self.cfg = links.read()
         self.items = links.catalog()
         self.bindings = links.bindings(self.cfg)
-        self.proof = None
+        self.last_read = self.proof = None
         self.armed = self.activating = False
         self.message, self.phase = "", "off"
         self.queue = deque()
         self.last_monitor = self.last_observed = 0
         self._clear()
         self.playout.shop_ready = self.ready
+        self.playout.shelf_warning = self.script_warning
         self.scene.configure(self.cfg["video"], self.items)
 
     def _clear(self):
@@ -77,16 +78,47 @@ class Director:
             return found
         return None
 
+    def shelf(self):
+        """过期列表仅用于对照已有绑定，切卡仍需三分钟内的新鲜凭据。"""
+        if self.armed:
+            return self.snapshot
+        found = self.last_read
+        return found["rows"] if found and found["session"] == self.feed.session() else {}
+
+    def script_warning(self, sku, rows=None):
+        rows = self.shelf() if rows is None else rows
+        if not rows or not any(r.get("priceKind") for r in rows.values()):
+            return ""
+        info = self.items.get(sku, {})
+        # 绑定依赖已审核的商品资料。改稿或改价后，旧绑定不能直接用于新稿。
+        if self.cfg["revision"] and self.cfg["catalog_version"] != store.catalog_version():
+            return "商品资料已更新，请在「商品切换」重新核对讲稿和报价并保存"
+        # 只核对原稿里明写的编号，不自动改写正式稿。
+        for n in info.get("references", []):
+            binding = self.bindings.get(n)
+            if not binding or binding["sku"] != sku or shop.mismatch(rows.get(n), binding):
+                return f"「{info['name']}」原稿提到 {n} 号，但与本场绑定或价格不符，请先核对讲稿"
+        for n, binding in self.bindings.items():
+            if binding["sku"] == sku:
+                issue = shop.mismatch(rows.get(n), binding)
+                if issue:
+                    return issue
+        return ""
+
     def status(self, *, detail=False):
         proof = self._current_proof()
         with self.guard:
             active = self.armed
-            observed = self.snapshot if active else (proof or {}).get("rows", {})
+            observed = self.shelf()
+            conflicts = {str(n): issue for n, b in self.bindings.items()
+                         if observed and (issue := shop.mismatch(observed.get(n), b))}
+            warnings = {sku: issue for sku in self.items if (issue := self.script_warning(sku, observed))}
             data = {"armed": active, "phase": self.phase, "message": self.message,
                     "connected": bool(self.feed.session()), "current": self.current,
                     "focus": (self.focus or {}).get("number"), "home": (self.home or {}).get("number"),
                     "queue": [r["number"] for r in self.queue], "seconds_left": max(0, round(self.until - self.clock())),
                     "read_id": proof["id"] if proof else "", "observed": list(observed.values()),
+                    "conflicts": conflicts, "script_warnings": warnings,
                     "video": self.scene.status(detail=detail), "revision": self.cfg["revision"]}
         if detail:
             with store.read_snapshot():
@@ -109,6 +141,11 @@ class Director:
             self.disable("已转人工，请重新核对实际讲解卡")
         elif op == "show_video":
             self.scene.show()
+        elif op == "list_video":
+            try:
+                return {"files": scenery.video_library(data.get("folder"))}
+            except (OSError, RuntimeError) as exc:
+                raise CheckFailed("无法读取素材，请检查文件夹路径和权限") from exc
         elif op == "plan":
             return self.plan(data)
         else:
@@ -117,6 +154,13 @@ class Director:
                     raise CheckFailed("本场自动切卡已启用，修改前请先转人工")
                 if op == "save":
                     video = scenery.validate_video(data.get("video"))
+                    known = self.shelf()
+                    if known:
+                        for row in data.get("links", []) if isinstance(data.get("links"), list) else ():
+                            if isinstance(row, dict) and row.get("product_id"):
+                                observed = known.get(row.get("number")) if type(row.get("number")) is int else None
+                                if not observed or observed["id"] != row["product_id"]:
+                                    raise CheckFailed("本场商品 ID 或编号已变化，请重新读取货架后绑定")
                     self.cfg = links.save(data, video)
                     self.items, self.bindings = links.catalog(), links.bindings(self.cfg)
                     self.scene.configure(video, self.items)
@@ -130,7 +174,7 @@ class Director:
                     self.proof = None
                     session = self.feed.session()
                     rows = self.bridge.read(session)
-                    self.proof = dict(session=session, rows=rows, id=uuid.uuid4().hex, at=self.clock())
+                    self.last_read = self.proof = dict(session=session, rows=rows, id=uuid.uuid4().hex, at=self.clock())
                     self.message = "请逐行核对商品、链接和报价，本次读取 3 分钟内有效"
                 elif op == "arm":
                     self.activating = True
@@ -153,6 +197,10 @@ class Director:
         if not bound or any(n not in bound for n in nums):
             return {"plan": "含未绑定的编号，不切卡", "switch": False}
         self._check_saved(data)
+        rows = self.shelf()
+        for n in nums:
+            if rows and (issue := shop.mismatch(rows.get(n), bound[n])):
+                return {"plan": issue + "。不切卡、不报价。", "switch": False}
         offers = "".join(links.offer(bound[n], self.items) for n in nums)
         if not parsed["request"]:
             if links._NEGATIVE.search(parsed["text"]) and not qa.find_field(parsed["question"]):
@@ -215,6 +263,8 @@ class Director:
             raise CheckFailed(shop.ERRORS["changed"])
         shop.check_map(rows, self.bindings)
         n = shop.active(rows)
+        if problem := self.script_warning(self.bindings[n]["sku"], rows):
+            raise CheckFailed(problem)
         self.session = proof["session"]
         try:
             card = self._adopt(self.bindings[n], shop.card_id(rows[n]), "assistant", f"本场核对{n}号", data.get("card_epoch"))

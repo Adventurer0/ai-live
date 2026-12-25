@@ -163,6 +163,8 @@ async function run(browser, origin){
     await open();
     await page.fill('#imp-source','目录发生更新时，保持这个草稿。');
     await page.fill('#imp-name','更新校验');
+    assert.equal(await page.inputValue('#imp-source'),'目录发生更新时，保持这个草稿。');
+    assert.equal(await page.inputValue('#imp-name'),'更新校验');
     await page.click('#imp-local');await waitFor('imp-review');
     const changed=await post('products',{name:'另一窗口添加的测试商品',sku:'TESTAX',aliases:[],status:'draft'});
     assert.equal(changed.status(),200);

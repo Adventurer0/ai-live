@@ -409,6 +409,7 @@ class IntegratedTest(unittest.TestCase):
         self.assertNotIn("secret-phrase", str(store.q("select * from audit")))
 
     def test_time_uses_fast_offline_fallback_and_cached_answers_use_dedicated_worker(self):
+        store.config_update({"voice_locked": False})
         import subprocess
         with patch.object(playout.edge_tts, "synthesize", side_effect=subprocess.TimeoutExpired(["mock"], 3)) as tts, \
                 patch.object(playout.tts, "local_fallback", return_value=(b"backup", 2)):
@@ -563,6 +564,7 @@ class IntegratedTest(unittest.TestCase):
             self.assertEqual(feed.status()["errors"], 0)
 
     def test_offline_voice_recovery_uses_cache_and_retries_original_after_short_break(self):
+        store.config_update({"voice_locked": False})
         import subprocess
         p = playout.Playout(self.engine)
         sample = Path(self.enterContext(tempfile.TemporaryDirectory())) / "mock.wav"

@@ -142,6 +142,7 @@ function draw(sample) {
   Studio.render(s,h,inbox,dm,sample.desktop);
   DigiDesktop.draw(sample);
   Showcase.draw(sample);
+  if (page === 'sec-models') drawVoice(s.playout);
   if (page === 'sec-system') {
     renderLive(s,h);
     renderSystem(s,h,caps);
@@ -484,7 +485,14 @@ function renderSystem(s, h, caps) {
 /* ---- 数字人形象 / 声音 / 大模型 ---- */
 const modelDrafts = new Set();
 $('sec-models').addEventListener('input', e => {
-  if (e.target.id) modelDrafts.add(e.target.id.split('-')[0]);
+  const id = e.target.id;
+  if (!id || id === 'voice-preview-text') return;
+  const group = id.split('-')[0];
+  modelDrafts.add(group);
+  if (group === 'voice') {
+    if (id === 'voice-select') $('voice-custom').value = '';
+    drawVoice(latest?.playout);
+  }
 });
 function setVal(id, v) {
   const el = $(id);
@@ -683,6 +691,14 @@ function renderModels(s) {
   $('llm-key').placeholder = llm.api_key_set ? '已保存（留空不修改）' : '输入 API Key（本地服务可留空）';
   $('tts-key').placeholder = ttsc.api_key_set ? '已保存（留空不修改）' : '输入 API Key（本地服务可留空）';
   const sel = $('voice-select');
+  if (!modelDrafts.has('voice')) {
+    $('voice-locked').checked = c.voice_locked !== false;
+    setVal('voice-custom', c.voices?.some(v=>v.voice_id===c.voice_id) ? '' : c.voice_id || '');
+  }
+  $('voice-guard-tip').textContent = c.tts?.enabled ?
+    '当前试听使用外部音色 '+c.tts.voice+'。开启锁定并应用后，讲稿和弹幕均使用此外部音色。' :
+    '点击「应用音色」保存。锁定后讲解和回答沿用试听音色。需要 Windows 备用音色时，请取消锁定并应用。';
+  $('voice-prepare').dataset.external = c.tts?.enabled ? '1':'0';
   const voices = c.voices || [];
   if (sel.options.length !== voices.length || sel.dataset.build !== voices.map((v) => v.voice_id).join(',')) {
     sel.innerHTML = voices.map((v) => `<option value="${esc(v.voice_id)}">${esc(v.label)}</option>`).join('');
@@ -690,6 +706,7 @@ function renderModels(s) {
   }
   if (!modelDrafts.has('voice') && document.activeElement !== sel) sel.value = c.voice_id || (voices[0] && voices[0].voice_id) || '';
   for (const group of ['voice','llm','tts']) DigiDrafts.restore(group);
+  drawVoice(latest?.playout);
 }
 async function loadAvatarTasks() {
   try {
@@ -1144,19 +1161,47 @@ $('avatar-form').addEventListener('submit', async (ev) => {
 $('btn-avatar-refresh').onclick = () => loadDetails();
 
 /* ---- voices / llm / tts ---- */
+function drawVoice(p) {
+  if (!p || !$('voice-prepare')) return;
+  const a=p.last_voice||{}, job=p.cache_job||{};
+  const via={engine:'试听通道',cache:'同音色缓存',edge:'在线合成',external:'外部合成',windows:'Windows 备用音色'};
+  $('voice-route').textContent=(p.voice_locked===false?'允许使用备用音色':'已锁定试听音色')+
+    (a.source?' · 上次提交 '+(via[a.source]||a.source)+' / '+(a.voice||''):' · 等待首次播报');
+  $('voice-route').classList.toggle('using-backup',a.source==='windows');
+  const button=$('voice-prepare'), blocked=p.voice_locked!==false && button.dataset.external==='1';
+  button.textContent=job.running?'停止准备':'提前准备本商品讲稿';
+  button.disabled=!job.running && (blocked||p.estop||p.safe_hold||modelDrafts.has('voice'));
+  $('voice-cache-tip').textContent=job.total?
+    job.sku+' · '+job.status+' '+job.ready+' / '+job.total+' 段'+(job.failed?'，失败 '+job.failed+' 段':''):
+    blocked?'当前锁定外部服务，不发送给其他服务。':modelDrafts.has('voice')?'应用音色后再准备讲稿。':'按已应用音色逐段在线准备，仅缓存不播放。';
+}
+$('voice-prepare').onclick=()=>act(async()=>{
+  const cancel=!!latest?.playout?.cache_job?.running;
+  if(!cancel && !confirm('将把当前商品的讲稿逐段发送至 Edge 在线语音服务，并把同音色音频缓存在本机。不会播放、开播或切卡。确认继续？'))
+    return {note:'已取消准备'};
+  await api('/v1/voices/cache',{action:cancel?'cancel':'prepare'});
+  return {note:cancel?'已停止准备，已完成的缓存仍可使用。':'后台准备中，不会播放。'};
+});
+
 $('btn-voice-select').onclick = () => act(async () => {
   const submitted = DigiDrafts.snapshot('voice');
   const custom = $('voice-custom').value.trim();
   const vid = custom || $('voice-select').value;
-  const r = await api('/v1/voices/select', { voice_id: vid, custom: !!custom });
-  if (submitted()) { modelDrafts.delete('voice'); $('voice-custom').value = ''; }
-  $('voice-msg').textContent = `已应用 ${r.voice_id}（下一句起生效）`;
+  const r = await api('/v1/voices/select', { voice_id: vid, custom: !!custom, voice_locked: $('voice-locked').checked });
+  if (submitted()) {
+    modelDrafts.delete('voice');
+    $('voice-custom').value = custom;
+    if (!custom) $('voice-select').value = vid;
+    drawVoice(latest?.playout);
+  }
+  $('voice-msg').textContent = `已应用 ${r.voice_id} · ${r.voice_locked?'已锁定试听音色':'允许备用音色'}，下一句起生效`;
   return r;
 });
 $('btn-voice-preview').onclick = () => act(async () => {
   $('voice-msg').textContent = '正在合成试听…';
-  const r = await api('/v1/voices/preview', { text: $('voice-preview-text').value });
-  $('voice-msg').textContent = r.note || '试听完成';
+  const vid = $('voice-custom').value.trim() || $('voice-select').value;
+  const r = await api('/v1/voices/preview', { text: $('voice-preview-text').value, voice_id:vid });
+  $('voice-msg').textContent = (r.note || '试听完成') + (modelDrafts.has('voice')?'。新音色需点「应用音色」才能用于讲解。':'');
   return r;
 });
 $('btn-llm-save').onclick = () => act(async () => {

@@ -4,7 +4,7 @@
   if (location.origin !== 'https://channels.weixin.qq.com' ||
       !/^\/platform\/live(?:\/|$)/.test(location.pathname) || window !== window.top ||
       !Number.isSafeInteger(command.until) || Date.now() > command.until) return {error:'page'};
-  const clean = v => String(v || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+  const clean = v => String(v || '').normalize('NFKC').replace(/[\u200b-\u200f\u2060\ufeff]/g,'').replace(/\s+/g, ' ').trim();
   const visible = el => {
     if (!el || !el.isConnected || !el.getClientRects().length ||
         el.closest('[hidden],[aria-hidden="true"],[inert]')) return false;
@@ -77,12 +77,159 @@
     if (buttons.size > 1 || (active && buttons.size)) return null;
     return {number, id, title, price, active, canStart:buttons.size===1, button:[...buttons][0]};
   }
+  // 直播管理的货架采用普通 div。用「序号、商品名、平台 ID、库存、价格」
+  // 确认单行，不依赖易变的 CSS 类名。多价格与起价只在界面能区分时解析。
+  const orderOf = t => /^(?:第|#)?\s*([1-9]\d{0,2})\s*(?:号(?:链接)?|[.、])?$/.exec(t)?.[1];
+  const itemIds = new Set(), idRows = new Set();
+  const skip = 'script,style,template,noscript,svg,[role="log"],[role="dialog"],[contenteditable="true"],[hidden],[inert]';
+  const detailId = /(?:商品\s*)?ID\s*:\s*(\d{6,32})(?!\d)/ig;
+  const stock = /库存\s*:?\s*(?:[\d,]+|充足|不限|售罄)/;
+  const detailMark = /写推荐语|推荐语|浏览\s*[\d,]+|已售\s*[\d,]+|销量\s*[\d,]+/;
+  function nameOf(raw) {
+    const t=clean(raw).replace(/\uFFFC/g,'').trim();
+    if(!t || t.length>380 || !/[\p{L}]/u.test(t) || labels.test(t) ||
+       /^(库存|已售|商品ID|写推荐语|销量|推荐语|浏览|添加商品|待播商品)|进入直播间|送出|关注了主播/.test(t))return '';
+    // WebView2 会同时保留完整标题和窄栏中带省略号的标题。
+    if (/(?:…|\.{3})$/.test(t)) {
+      for(let i=2;i<t.length;i++) {
+        const prefix=t.slice(0,i).trim(),rest=t.slice(i).replace(/(?:…|\.{3})$/,'').trim();
+        if(rest.length>=4 && prefix.startsWith(rest))return prefix.length<=180?prefix:'';
+      }
+      return '';
+    }
+    return t.length<=180?t:'';
+  }
+  function priceFields(text){
+    const values=[...text.matchAll(/[¥￥]\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\s*(\.\d{1,2}))?(?![\d.])/g)]
+      .map(m=>m[1].replace(/,/g,'')+(m[2]||''));
+    const prices=[...new Set(values)];
+    const promo=/活动价|优惠价|直播价|到手价/.test(text);
+    const from=/[¥￥]\s*[\d,.]+\s*(?:元\s*)?起|起售|起价/.test(text);
+    const ambiguous=prices.length!==1 && !(prices.length===2 && promo && +prices[0]<+prices[1]);
+    const price=ambiguous?'':prices[0];
+    const priceKind=ambiguous?'unknown':from?'from':promo?'promotion':'fixed';
+    return {price,priceKind,originalPrice:priceKind==='promotion' && prices.length===2?prices[1]:''};
+  }
+  function texts(node,visit){
+    // 只用页面公开呈现的文字节点，兼容序号、标题和 ID 没有独立标签的货架。
+    const it=document.createTreeWalker(node,NodeFilter.SHOW_TEXT);
+    for(let t=it.nextNode();t;t=it.nextNode()){
+      if(!t.parentElement || !t.data.trim() || t.parentElement.closest(skip))continue;
+      const v=clean(t.data);
+      if(v)visit(v,t);
+    }
+  }
+  function describeRow(values){
+    const joined=values.join('\n');
+    if(joined.length>3200 || !stock.test(joined)||!detailMark.test(joined))return null;
+    const ids=[...joined.matchAll(detailId)];
+    if(ids.length!==1)return null;
+    const id=ids[0][1], head=joined.slice(0,ids[0].index).trim().split('\n');
+    const num=head.findIndex(x=>orderOf(x));
+    if(num<0||num>5)return null;
+    const number=Number(orderOf(head[num]));
+    const titles=head.slice(num+1).map(nameOf).filter(Boolean);
+    const title=titles[0];
+    if(!title)return null;
+    const rest=joined.slice(ids[0].index+ids[0][0].length);
+    const price=priceFields(rest);
+    return {number,id,title,...price,active:values.some(x=>showing.test(x)),canStart:false,button:null};
+  }
+  function attachControl(row,data,entries){
+    const controls=new Set();
+    for(const [label,t] of entries){
+      if(!labels.test(label))continue;
+      let c=t.parentElement;
+      if(!visible(c))continue;
+      if(showing.test(label)){data.active=true;continue}
+      let target=c.closest(clickables);
+      if(!target || !row.contains(target) || !start.test(getText(target))){
+        target=null;
+        for(;c && c!==row && row.contains(c);c=c.parentElement){
+          if(!start.test(getText(c)))break;
+          if(getComputedStyle(c).cursor==='pointer'){target=c;break}
+        }
+      }
+      if(!target || !visible(target) || !row.contains(target) ||
+         target.closest('form,[disabled],[aria-disabled="true"],[class*="disabled" i],a[href]:not([href=""]):not([href="#"])') ||
+         getComputedStyle(target).pointerEvents==='none' || target.matches(':disabled')) continue;
+      if([...controls].some(n=>n.contains(target)||target.contains(n)))continue;
+      controls.add(target);
+    }
+    if(controls.size===1&&!data.active&&!['from','unknown'].includes(data.priceKind)){
+      data.button=[...controls][0];data.canStart=true;
+    }
+  }
+  const roots=[document.body];
+  for(let i=0;i<roots.length && i<64;i++){
+    for(const el of roots[i].querySelectorAll('*'))if(el.shadowRoot)roots.push(el.shadowRoot);
+  }
+  let anchored=false, recognized=false;
+  for(const root of roots){
+    const hints=[], bars=[], end=[];
+    texts(root,(v,t)=>{
+      if(/^(添加商品|待播商品|商品列表|直播商品|分类|优惠券)$/.test(v))bars.push([v,t]);
+      else if(/^(送礼记录|本场直播未开通打赏|评论|敏感词)$/.test(v))end.push(t);
+      else if(/^(?:商品\s*)?ID\s*:|库存|写推荐语/i.test(v)&&v.length<100)hints.push(t);
+    });
+    const bar=bars.find(([v])=>v==='待播商品')?.[1];
+    const after=(a,b)=>!!(a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING);
+    const finish=bar && end.find(t=>after(bar,t));
+    const zone=bar && finish && bars.some(([v,t])=>v==='添加商品' && after(t,bar));
+    const inZone=t=>!!zone&&after(bar,t)&&after(t,finish);
+    const valid=t=>!t.parentElement.closest(banned) || (inZone(t)&&
+      !t.parentElement.closest('[class*="chat" i],[class*="comment" i],[class*="question" i]'));
+    // 先查单行，价格和按钮可以位于商品详情的同级。在找到按钮以前不要过早停止上溯。
+    for(const hint of hints){
+      if(!valid(hint)||[...idRows].some(r=>r.contains(hint)))continue;
+      anchored=true;
+      let best;
+      for(let row=hint.parentElement,level=0;row&&row!==document.body&&level<16;row=row.parentElement,level++){
+        if(row.textContent.length>6200||idRows.has(row))break;
+        if(!/库存/.test(row.textContent)||!/(?:浏览|推荐语|已售|销量)/.test(row.textContent))continue;
+        if(!visible(row))continue;
+        const entries=[];
+        texts(row,(value,t)=>{if(visible(t.parentElement))entries.push([value,t])});
+        const data=describeRow(entries.map(([v])=>v));
+        if(!data)continue;
+        recognized=true;
+        if(!best||data.price||best[1].priceKind==='unknown')best=[row,data];
+        if(entries.some(([v])=>labels.test(v))){
+          // 有序号、ID、库存和推荐语的同一行才可能拿到讲解按钮。
+          attachControl(row,data,entries);
+          best=[row,data];break;
+        }
+      }
+      if(!best)continue;
+      const [row,data]=best;
+      if(itemIds.has(data.id))return {error:'ambiguous'};
+      rows.set(row,data);idRows.add(row);itemIds.add(data.id);
+    }
+    // 部分窄版把商品分散在平级标签中。只取货架工具栏到送礼/评论区域之前的片段。
+    // 这种情况无法保证按钮归属，只返回对照清单，绝不从字符串推测可点击控件。
+    if(zone){
+      let segment=[];
+      texts(root,(v,t)=>{
+        if(!inZone(t)||!valid(t)||!visible(t.parentElement))return;
+        if(!segment.length && !orderOf(v))return;
+        segment.push(v);
+        if(!labels.test(v))return;
+        const data=describeRow(segment);segment=[];
+        if(data&&!itemIds.has(data.id)){
+          rows.set(t,data);itemIds.add(data.id);
+        }
+      });
+    }
+  }
   const targets = [...document.querySelectorAll(clickables + ',span,div,p,em,strong')]
     .filter(el => el.childElementCount < 5 && !el.closest(banned) && el.textContent.length < 60 &&
             labels.test(getText(el)) && visible(el));
   if (targets.length > 1000) return {error:'ambiguous'};
   for (const control of targets) {
+    if ([...idRows].some(row=>row.contains(control))) continue;
     for (let row=control.parentElement, level=0; row && level<9 && row!==document.body; row=row.parentElement,level++) {
+      // 带可见平台 ID 的商品由上面的专用读取器处理，不能降级为只看标题的可点击行。
+      if (/\bID\s*[:：]\s*\d{6,32}/i.test(row.textContent)) break;
       if (!(row.matches('tr,li,[role="row"],[role="listitem"],[data-product-id],[data-commodity-id],[data-goods-id]') ||
            /(?:item|row|card|cell)/i.test(row.className))) continue;
       if (row.querySelectorAll('tr,li,[role="row"],[role="listitem"],[data-product-id],[data-goods-id]').length > 1) break;
@@ -92,7 +239,7 @@
     }
   }
   const all = [...rows.values()].sort((a,b)=>a.number-b.number);
-  if (!all.length) return {error:'unavailable'};
+  if (!all.length) return {error:recognized?'ambiguous':anchored?'incomplete':'unavailable'};
   if (all.length > 200 || new Set(all.map(r=>r.number)).size !== all.length ||
       new Set(all.map(r=>r.id ? 'id:'+r.id : 'title:'+r.title+'|'+r.price)).size !== all.length ||
       all.filter(r=>r.active).length > 1) return {error:'ambiguous'};
@@ -100,7 +247,7 @@
   if (command.op === 'read') return {rows:output};
   if (command.op !== 'take' || !Array.isArray(command.expected) || Date.now() > command.until ||
       command.expected.length !== all.length || command.expected.some((r,i) =>
-        !['number','id','title','price'].every(k => r[k] === all[i][k])) ||
+        !['number','id','title','price','priceKind','originalPrice'].every(k => (r[k]??'') === (all[i][k]??''))) ||
       all.find(r=>r.active)?.number !== command.previous) return {error:'changed'};
   const chosen = all.find(r=>r.number===command.target);
   if (!chosen || chosen.active || !chosen.canStart || !visible(chosen.button) ||
