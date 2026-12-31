@@ -27,6 +27,36 @@ else:
 
 @unittest.skipIf(np is None, "引擎补丁测试需要 numpy")
 class TimingTest(unittest.TestCase):
+    def test_picture_tracks_elapsed_time_and_copies_reused_frame(self):
+        delay = av._PictureDelay()
+        src = np.zeros((2, 3, 3), dtype=np.uint8)
+        for i in range(100):
+            src.fill(i)
+            frame = delay.push(i / 25, src)
+            self.assertEqual(int(frame[0, 0, 0]), max(0, i - 8))
+        # 进入下一段时不会把断流前的画面重新送出。
+        src.fill(127)
+        self.assertTrue(np.all(delay.push(6, src) == 127))
+        self.assertEqual(delay.push(6.04, src[:1]).shape, (1, 3, 3))
+        # Windows 时钟同一刻度到达的两帧也应先保留较早的一帧。
+        self.assertTrue(np.all(delay.push(6.5, src) == 127))
+        src.fill(42)
+        self.assertTrue(np.all(delay.push(6.5, src) == 127))
+        for i in range(400):
+            delay.push(7 + i * .001, src)
+        self.assertLessEqual(len(delay.pending), 12)
+
+    def test_picture_handles_irregular_cadence_and_audio_keeps_sample_spacing(self):
+        delay = av._PictureDelay()
+        for i, t in enumerate((0., .039, .08, .16, .24, .279, .32, .36, .4)):
+            frame = delay.push(t, np.full((2, 3, 3), i))
+        self.assertTrue(np.all(frame == 2))
+        schedule = av._Schedule(av.DIRECT_AUDIO_SEC)
+        for i in range(40):
+            schedule.append(i * .02 + (i % 3) * .003, np.zeros(320))
+        self.assertAlmostEqual(schedule.pending[-1][0], .05 + .78)
+        self.assertAlmostEqual(av.DELAY_SEC - schedule.delay + av.DIRECT_VIDEO_SEC, .72)
+
     def test_one_second_audio_uses_sample_clock_and_keeps_tail(self):
         s = av._Schedule()
         signal = np.arange(16003, dtype=np.int16)
@@ -317,6 +347,9 @@ class DeviceTest(unittest.TestCase):
                 self._audio_queue.put_nowait(frame.tobytes())
                 self.parent.notify(event)
 
+            def push_video_frame(self, frame):
+                return frame
+
             def _play_audio_loop(self):
                 raise AssertionError("不应启动旧的阻塞消费线程")
 
@@ -386,6 +419,19 @@ class DeviceTest(unittest.TestCase):
         out.stop()
         second.open.return_value.close.assert_called_once()
         second.terminate.assert_called_once()
+
+    def test_direct_camera_buffers_non_portrait_frames_and_flush_discards_them(self):
+        out = self.output()
+        self.assertEqual(out._av_schedule.delay, av.DIRECT_AUDIO_SEC)
+        self.assertTrue(out._av_direct)
+        old = np.zeros((960, 720, 3), dtype=np.uint8)
+        new = np.ones_like(old)
+        out.push_video_frame(old)
+        self.assertFalse(out.push_video_frame(frame=new).any())
+        out._av_clear()
+        self.assertTrue(out.push_video_frame(new).all())
+        out.stop()
+        self.assertFalse(out._av_picture.pending)
 
     def test_open_failure_backoff_releases_handles_and_preserves_explicit_device_zero(self):
         manager = self.pa.PyAudio.return_value

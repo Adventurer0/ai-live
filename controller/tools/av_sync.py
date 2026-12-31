@@ -14,7 +14,10 @@ import weakref
 
 import numpy as np
 
+# 旧引擎自己维护声卡队列。直写模式只留少量抖动余量，另用画面缓冲补偿输出延迟。
 DELAY_SEC = 0.45
+DIRECT_AUDIO_SEC = 0.05
+DIRECT_VIDEO_SEC = 0.32
 SAMPLE_RATE = 16000
 BLOCK_SEC = 0.04
 IDLE_RESET = 0.25
@@ -282,9 +285,30 @@ class _VoiceClock:
         return last is not None and now - last >= QUIET_SEC
 
 
+class _PictureDelay:
+    """按采集时间取人物帧，不阻塞送帧线程。背景在取帧后按当前商品合成。"""
+    def __init__(self):
+        self.pending = deque(maxlen=12)
+
+    def clear(self):
+        self.pending.clear()
+
+    def push(self, now, frame):
+        q = self.pending
+        if q and (now - q[-1][0] > IDLE_RESET or frame.shape != q[-1][1].shape):
+            q.clear()
+        # 引擎可能反复使用同一块图像内存。
+        q.append((now, frame.copy()))
+        target = now - DIRECT_VIDEO_SEC
+        while len(q) > 1 and (q[0][0] + q[1][0]) * .5 <= target:
+            q.popleft()
+        return q[0][1]
+
+
 class _Schedule:
     """按音频时间排队。输入中断只重新确定后续时间，不丢弃前一段的尾音。"""
-    def __init__(self):
+    def __init__(self, delay=None):
+        self.delay = DELAY_SEC if delay is None else delay
         self.pending = deque()
         self.next_due = None
         self.last_input = None
@@ -293,9 +317,9 @@ class _Schedule:
     def append(self, now, samples):
         start = self.last_input is None or now - self.last_input > IDLE_RESET
         if self.next_due is None:
-            self.next_due = now + DELAY_SEC
+            self.next_due = now + self.delay
         elif start or self.next_due < now:
-            self.next_due = max(self.next_due, now + DELAY_SEC)
+            self.next_due = max(self.next_due, now + self.delay)
         due = self.next_due
         block = int(SAMPLE_RATE * BLOCK_SEC)
         for i in range(0, len(samples), block):
@@ -449,12 +473,16 @@ def install():
     def init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
         self._av_cv = threading.Condition()
-        self._av_schedule = _Schedule()
         self._av_background = _ProductVideo()
         self._av_voice = _VoiceClock()
         self._av_direct = (callable(original_loop) and callable(original_start)
                            and callable(original_stop) and all(hasattr(self, attr) for attr in
                            ("audio_output_device", "_audio_queue", "_audio_thread", "_quit_event")))
+        calibrated = self._av_direct and callable(original_video)
+        self._av_schedule = _Schedule(DIRECT_AUDIO_SEC if calibrated else None)
+        self._av_picture = _PictureDelay() if calibrated else None
+        if calibrated:
+            _log(f"直写音画同步：音频缓冲 {DIRECT_AUDIO_SEC:.3f}s，人物缓冲 {DIRECT_VIDEO_SEC:.3f}s")
         if self._av_direct:
             self._av_voice.last_sound = float("-inf")
         self._av_quit = threading.Event()
@@ -469,6 +497,8 @@ def install():
             if stopping:
                 self._av_quit.set()
             self._av_schedule.clear()
+            if self._av_picture is not None:
+                self._av_picture.clear()
             self._av_voice.last_sound = float("-inf")
             self._av_sent = self._av_total = 0
             self._av_cv.notify_all()
@@ -603,6 +633,15 @@ def install():
                     args = (selected.copy(), *args[1:])
                 else:
                     kwargs["frame"] = selected.copy()
+        if self._av_picture is not None and isinstance(original, np.ndarray) and original.ndim == 3:
+            with self._av_cv:
+                if self._av_quit.is_set():
+                    return
+                buffered = self._av_picture.push(time.monotonic(), args[0] if args else kwargs["frame"])
+            if args:
+                args = (buffered, *args[1:])
+            else:
+                kwargs["frame"] = buffered
         mix = self._av_background
         if not isinstance(original, np.ndarray) or original.shape != (1280, 720, 3):
             return original_video(self, *args, **kwargs)
@@ -627,7 +666,7 @@ def install():
     if original_video:
         cls.push_video_frame = video
     cls._av_sync_patched = True
-    _log(f"已接管虚拟摄像头，音频延迟 {DELAY_SEC}s")
+    _log("已接管虚拟摄像头")
     try:
         _install_avatar(outputs)
     except Exception as exc:
