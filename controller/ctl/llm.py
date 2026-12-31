@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import live_http, realtime
+from . import live_http, model_settings, realtime
 from .qa import COMPARE_WORD, find_skus, is_test_fact, norm, unknown_models
 
 
@@ -37,7 +37,7 @@ def _post(cfg, messages, timeout=30, max_tokens=600):
     body = {
         "model": str(cfg.get("model") or ""),
         "messages": messages,
-        "temperature": float(cfg.get("temperature") or 0.4),
+        "temperature": model_settings.temperature(cfg.get("temperature", 0.4)),
         "max_tokens": int(max_tokens),
         "stream": False,
     }
@@ -47,7 +47,10 @@ def _post(cfg, messages, timeout=30, max_tokens=600):
     key = str(cfg.get("api_key") or "").strip()
     if key:
         headers["Authorization"] = "Bearer " + key
-    if supports_quick_reply(body["model"]):
+    thinking = cfg.get("thinking", "auto")
+    if thinking in ("enabled", "disabled"):
+        body["thinking"] = {"type": thinking}
+    elif thinking == "auto" and supports_quick_reply(body["model"]):
         body["thinking"] = {"type": "disabled"}
     deadline = time.monotonic() + timeout
     while True:
@@ -69,7 +72,7 @@ def _post(cfg, messages, timeout=30, max_tokens=600):
                 e.close()
             # 部分兼容网关不接受此字段。只在明确指向该字段的参数错误时重试一次。
             remaining = deadline - time.monotonic()
-            if (e.code in (400, 422) and "thinking" in body and "thinking" in detail.lower()
+            if (thinking == "auto" and e.code in (400, 422) and "thinking" in body and "thinking" in detail.lower()
                     and remaining > 0.5):
                 body.pop("thinking")
                 timeout = remaining
@@ -186,21 +189,30 @@ def _normalize_claim(text):
 
 
 def live_answer_supported(spoken, ctx, rule):
-    """过滤明显的跨款、未核实数字和促销承诺，失败时沿用原规则的回答。"""
+    """直播和规则编辑器共用同一组校验。"""
+    return not answer_issues(spoken, ctx, rule)
+
+
+def answer_issues(spoken, ctx, rule):
+    """返回未通过的类型和原词，供工作台定位。"""
     products = ctx.get("products") or []
     active = [p for p in products if p.get("status") == "active"]
-    if not spoken.strip() or _CLAIM.search(spoken) or unknown_models(spoken, active):
-        return False
+    if not spoken.strip():
+        return [("empty", "")]
+    issues = [("claim", m[0]) for m in _CLAIM.finditer(spoken)]
+    issues.extend(("model", code) for code in unknown_models(spoken, active))
     if rule.get("reason") == "general":
         # 常识问题可以出现数字，但不能借此给商品添加承诺或规格。
-        return not find_skus(spoken, products) and not re.search(r"售价|库存|下单|产品|商品|箱子|行李箱|保修|质保|快递", spoken)
+        if find_skus(spoken, products) or re.search(r"售价|库存|下单|产品|商品|箱子|行李箱|保修|质保|快递", spoken):
+            issues.append(("general", ""))
+        return issues
     ids = rule.get("evidence") or []
     facts = ctx.get("facts") or {}
     scope = {rule.get("subject_sku") or ctx.get("active_sku")}
     if rule.get("reason") == "compare":
         scope = {sku for sku, fields in facts.items() if any(f.get("id") in ids for f in fields.values())}
-    if set(find_skus(spoken, products)) - scope:
-        return False
+    for sku in sorted(set(find_skus(spoken, products)) - scope):
+        issues.append(("cross_sku", sku))
     content = _normalize_claim(spoken)
     allowed = set()
     for p in active:
@@ -216,17 +228,18 @@ def live_answer_supported(spoken, ctx, rule):
             value = _normalize_claim(f.get("value", ""))
             unit = _normalize_claim(f.get("unit") or "")
             allowed.update(_AMOUNT.findall(value if value.endswith(unit) else value + unit))
-    if re.search(r"[零一二三四五六七八九十百千万两点]+(?:kg|km|cm|wh|h|min)", content):
-        return False
-    if rule.get("field") in ("price", "stock") and _AMOUNT.search(content):
-        return False
-    if set(_AMOUNT.findall(content)) - allowed:
-        return False
+    for m in re.finditer(r"[零一二三四五六七八九十百千万两点]+(?:kg|km|cm|wh|h|min)", content):
+        issues.append(("number", m[0]))
+    if rule.get("field") in ("price", "stock"):
+        allowed.clear()
+    for amount in dict.fromkeys(_AMOUNT.findall(content)):
+        if amount not in allowed:
+            issues.append(("number", amount))
     if rule.get("field") == "detach":
         negative = re.search(r"不(?:能|可)|无法", spoken)
         if bool(negative) != ("不能拆" in rule.get("spoken", "")):
-            return False
-    return True
+            issues.append(("detach", ""))
+    return issues
 
 
 def answer_general(text, cfg):

@@ -117,6 +117,20 @@ class ImportTest(unittest.TestCase):
         self.assertEqual("".join(preview["texts"]), raw)
         self.assertGreater(preview["skipped"], 0)
 
+    def test_permanent_import_has_separate_price_expiry(self):
+        payload = self.payload(facts=FIXTURE, facts_checked=True, approved=True, approved_permanent=True)
+        for changes in ({}, dict(approved=False), dict(approved_until="2099-01-01"),
+                        dict(fact_until="2001-01-01")):
+            with self.assertRaises(ValueError):
+                web._save_import({**payload, **changes})
+        self.assertEqual(store.catalog_version(), self.version)
+        sku = web._save_import(dict(payload, fact_until="2099-01-01"))[1]["sku"]
+        self.assertTrue(store.script_review(sku)["permanent"])
+        self.assertEqual(store.fact_map(sku)["price"]["valid_to"], "2099-01-01")
+        with patch.object(store, "today", return_value="2099-01-02"):
+            self.assertTrue(store.script_ready(sku, "live"))
+            self.assertNotIn("price", store.fact_map(sku))
+
     def test_atomic_new_product_review_presets_expiry_and_history(self):
         cfg = store.config()
         card = store.room_card(web.ROOM)
@@ -146,6 +160,66 @@ class ImportTest(unittest.TestCase):
             self.assertFalse(store.script_ready(sku, "live"))
             self.assertNotIn("price", store.fact_map(sku))
             self.assertNotIn("799", interaction.resolve("多少钱", web.ctx_for(web.ROOM), new)["spoken"])
+
+    def test_trash_round_trip_keeps_data_and_blocks_stale_editors(self):
+        player = playout.Playout(Mock())
+        self.enterContext(patch.object(web, "STATE", SimpleNamespace(playout=player)))
+        sku = web._save_import(self.payload(facts=FIXTURE, facts_checked=True, approved=True,
+                                           approved_until="2099-01-01", presets=True))[1]["sku"]
+        old = web._catalog()[1]
+        original = next(p for p in old["products"] if p["sku"] == sku)
+        saved = store.config()["interaction"]["presets"][sku]
+        delete = web.ROUTES_POST["/v1/catalog/products/delete"]
+        restore = web.ROUTES_POST["/v1/catalog/products/restore"]
+        payload = dict(sku=sku, expected_version=old["version"], confirmed=True)
+        for changes in (dict(confirmed=False), dict(sku="A09"), dict(expected_version=False),
+                        dict(sku="UNKNOWN"), dict(expected_version=old["version"]-1)):
+            with self.assertRaises(ValueError):
+                delete({**payload, **changes})
+        self.assertEqual(web._catalog()[1], old)
+        self.assertEqual(delete(payload)[0], 200)
+        store.init()
+        cat = web._catalog()[1]
+        self.assertEqual([p["sku"] for p in cat["trash"]], [sku])
+        self.assertEqual(store.stats()["products"], len(old["products"])-1)
+        self.assertEqual(cat["scripts"], self.original)
+        self.assertFalse(store.facts(sku))
+        self.assertFalse(store.script_review(sku))
+        self.assertEqual(imp.original({"sku": sku})[0], 404)
+        self.assertNotIn(sku, web.ctx_for(web.ROOM)["facts"])
+        self.assertEqual(web._check_product(sku)[0], 400)
+        self.assertFalse(any(item["sku"]==sku for item in player._scripts))
+        with self.assertRaises(ValueError):
+            store.upsert_product(sku, "另一个商品")
+        with self.assertRaises(ValueError):
+            store.set_field(sku,"weight","4","kg",source_quote="净重4kg")
+        with self.assertRaises(ValueError):
+            store.set_scripts([dict(sku=sku, text="旧标签页提交")], sku_only=sku)
+        with self.assertRaises(ValueError):
+            imp.save(self.payload(mode="append", sku=sku))
+        with self.assertRaises(ValueError):
+            restore(payload)
+        self.assertEqual(restore({**payload, "expected_version":cat["version"]})[0], 200)
+        restored = web._catalog()[1]
+        self.assertFalse(restored["trash"])
+        product = next(p for p in restored["products"] if p["sku"] == sku)
+        self.assertEqual({**product,"updated_at":original["updated_at"]},original)
+        self.assertEqual(player._scripts,old["scripts"])
+        self.assertEqual(imp.original({"sku":sku})[1]["source"],SAMPLE)
+        self.assertEqual(store.config()["interaction"]["presets"][sku],saved)
+        with patch.object(store, "today", return_value="2099-01-02"):
+            self.assertFalse(store.script_ready(sku,"live"))
+
+    def test_recycle_rejects_queued_and_switching_product(self):
+        utterance = store.utterance_add("answer", "测试", sku="A11")
+        with self.assertRaisesRegex(ValueError,"待播"):
+            store.recycle_product("A11", self.version)
+        store.utterance_state(utterance["id"], "played")
+        store.switch_create(web.ROOM, "A09", "A11", "test-swap", 1)
+        with self.assertRaisesRegex(ValueError,"正在切换"):
+            store.recycle_product("A11", self.version)
+        self.assertEqual(store.catalog_version(), self.version)
+        self.assertFalse(store.deleted_products())
 
     def test_conflict_duplicate_and_unconfirmed_edits_no_writes(self):
         for changes in ({"expected_version": self.version-1}, {"sku": "a09"}, {"sku": "bad sku"},

@@ -352,9 +352,12 @@ def _new_product(conn, name, requested, approved):
     name = _text(name, 80, "商品名称")
     if re.search(r"[\n\r]", name):
         raise ValueError("商品名称请写在一行内")
-    existing = list(conn.execute("SELECT sku,name FROM product"))
+    existing = list(conn.execute("SELECT sku,name,status FROM product"))
     def normalized(text):
         return _compact(unicodedata.normalize("NFKC", text)).casefold()
+    if any(row["status"] == "deleted" and (normalized(row["name"]) == normalized(name) or
+           row["sku"] == str(requested or "").strip().upper()) for row in existing):
+        raise ValueError("回收站里有同名或同编号商品，请先恢复，或更换名称和编号")
     if any(normalized(row["name"]) == normalized(name) for row in existing):
         raise ValueError("已有同名商品。可选择追加或替换讲稿，不会自动覆盖")
     codes = {row["sku"] for row in existing}
@@ -420,7 +423,15 @@ def save(payload):
     if type(version) is not int:
         raise ValueError("缺少商品版本，请刷新后再试")
     approved = payload.get("approved") is True
-    until = _text(payload.get("approved_until"), 10, "核对有效期") if approved else ""
+    permanent = payload.get("approved_permanent", False)
+    if type(permanent) is not bool or (permanent and (not approved or payload.get("approved_until"))):
+        raise ValueError("请先勾选正式稿核对，长期有效与指定讲稿日期只能选一项。")
+    until = _text(payload.get("approved_until"), 10, "核对有效期") if approved and not permanent else ""
+    fact_until = _text(payload.get("fact_until", ""), 10, "商品资料有效期", optional=True) if permanent else until
+    if fact_until and permanent:
+        store._check_day("商品资料有效期", fact_until)
+        if fact_until < store.today():
+            raise ValueError("商品资料有效期不能早于今天")
     if until:
         store._check_day("核对有效期", until)
         if until < store.today():
@@ -439,17 +450,17 @@ def save(payload):
         count = presets = 0
         if mode == "new":
             sku = _new_product(conn, payload.get("name"), payload.get("sku"), approved)
-            count, presets = _add_facts(conn, sku, selected, source, texts, until, payload.get("presets") is True)
+            count, presets = _add_facts(conn, sku, selected, source, texts, fact_until, payload.get("presets") is True)
         else:
             sku = _sku(payload.get("sku"))
-            if not conn.execute("SELECT 1 FROM product WHERE sku=?", (sku,)).fetchone():
+            if not conn.execute("SELECT 1 FROM product WHERE sku=? AND status<>'deleted'", (sku,)).fetchone():
                 raise ValueError("所选商品已不存在")
         before = [item["text"] for item in _read_meta(conn, "scripts", []) if item["sku"] == sku]
         final = before + texts if mode == "append" else texts
         if mode == "append" and before[-len(texts):] == texts:
             raise ValueError("原讲稿末尾已经有相同的内容，未重复追加")
         store.set_scripts([{"sku": sku, "text": t} for t in final], sku_only=sku,
-                          approved_until=until, expected_version=_read_meta(conn, "catalog_version", 0),
+                          approved_until=until, permanent=permanent, expected_version=_read_meta(conn, "catalog_version", 0),
                           _conn=conn)
         _write_meta(conn, "script_import:" + sku, {"source": source, "previous": before, "at": store.iso(),
                                                    "mode": mode, "sku": sku})

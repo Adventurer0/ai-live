@@ -3,6 +3,8 @@ import json
 import re
 import unicodedata
 
+from .rulebook import template
+
 # 字段规则：(字段, 关键词, 允许单位, 单位缺省)
 FIELD_RULES = [
     ("airline", r"登机|托运|飞机|航司|航空|民航|过安检|带上飞机|带到飞机", None, ""),
@@ -42,10 +44,7 @@ CHARGE_DEVICE = re.compile(r"(?:能|可以|给|支持|用).{0,6}(?:手机|平板
 COMPARE_WORD = re.compile(r"对比|比较|哪个|哪款|哪台|区别|差别|还是|差多少|和.{0,12}(比|相比)")
 UNKNOWN_MODEL = re.compile(r"(?<![a-z0-9])[a-z]\s*-?\s*\d{2,3}[a-z]?(?![a-z0-9])", re.I)
 
-GUIDE = {
-    "price": "价格和优惠要以商品页的实时结算为准，我这边不报固定的到手价，您点开当前链接看一下最准确。",
-    "stock": "库存和发货时间要以商品页显示为准，我不报可能已经变化的数字，您在下单页能看到实时状态。",
-}
+GUIDE = {key: template("guide_" + key) for key in ("price", "stock")}
 
 
 # 仅选择当前商品确实录入的专项资料。普通机型依然走已有规则或模型。
@@ -69,6 +68,10 @@ DETAILS = (
     ("places", r"能上路|马路|公路|校园|学校|学生|小孩|孩子.{0,5}骑|儿童|未成年|在哪.{0,4}骑|哪里.{0,3}骑|车站.{0,5}骑|机场.{0,5}骑|展馆.{0,5}骑"),
     ("options", r"怎么选.{0,5}电池|电池.{0,8}(?:够不够|够用吗|怎么选)|一块够|双电池.{0,5}(?:区别|值得|有用)|单[电池]*和双"),
 )
+
+
+DETAIL_FIELDS = {key for key, _ in DETAILS}
+FACT_FIELDS = (DETAIL_FIELDS | set(FIELD_ORDER)) - {"price", "stock", "airline"}
 
 
 def detail_field(text, base, fields):
@@ -209,35 +212,27 @@ def _quote_price(text, price):
             matched = [part for part in parts if wanted[0] in part and re.search(r"\d+元", part)]
             if len(matched) == 1:
                 value = matched[0]
-    return value + "。下单前请核对商品页的规格和结算金额。"
+    return template("price").format(报价=value)
+
+
+def detach_word(f):
+    return "可以拆下" if str(f["value"]).strip().startswith(("可", "能")) else "不能拆下"
+
+
+def charging_time(f):
+    val = _fmt_value(f)
+    return val if val.startswith(("约", "大约")) else "大约需要 " + val
 
 
 def _sentence(sku, f, field=None):
     field = field or f.get("field")
     cond = str(f.get("condition") or "").strip()
     val = _fmt_value(f)
-    if field == "weight":
-        body = f"{sku} 的官方整机自重是 {val}。"
-    elif field == "size":
-        body = f"{sku} 是{val}的箱子。" if f.get("unit") == "寸" else f"{sku} 的箱体外部尺寸是 {val}。"
-    elif field == "capacity":
-        body = f"{sku} 的箱内容量约为{val}。"
-    elif field == "battery":
-        body = f"{sku} 的电池额定能量是 {val}。"
-    elif field == "detach":
-        body = f"{sku} 的电池{'可以拆下' if val.startswith(('可', '能')) else '不能拆下'}。"
-    elif field == "charging":
-        # val 里可能自带「约」（如「约 3.5小时」），再套「大约需要」会念成「大约需要 约 3.5小时」
-        lead = "" if val.startswith(("约", "大约")) else "大约需要 "
-        body = f"{sku} 用原装充电器充满{lead}{val}。"
-    elif field == "range":
-        body = f"{sku} 标称续航 {val}。"
-    elif field == "load":
-        body = f"{sku} 的最大骑行载荷是 {val}。"
-    elif field == "warranty":
-        body = f"{sku} 的售后是{val}。"
-    elif field in {name for name, _ in DETAILS}:
-        body = val.rstrip("。") + "。"
+    if field in FACT_FIELDS:
+        if field in DETAIL_FIELDS and field != "capacity":
+            val = val.rstrip("。")
+        body = template(field, f.get("unit")).format(商品名=sku, 资料值=val,
+            拆装说明=detach_word(f), 充电时长=charging_time(f))
     else:
         body = f"{sku} 的{field}是 {val}。"
     if cond and cond not in body:
@@ -260,7 +255,7 @@ def _gate_test(f, ctx):
         return None
     if ctx.get("mode", "rehearsal") != "rehearsal":
         return {"action": "handoff", "reason": "test_data_in_live",
-                "spoken": "这项资料还没完成核实，请以商品页说明为准，稍后由值守同事回复您。"}
+                "spoken": template("test_data_in_live")}
     return None
 
 
@@ -285,7 +280,7 @@ def analyze(text, ctx):
         return {"action": "silent", "reason": "offtopic"}
     if CHARGE_DEVICE.search(t):
         return {"action": "handoff", "reason": "device_charging",
-                "spoken": "外接设备的充电能力需要核实，请以商品页的接口说明为准。"}
+                "spoken": template("device_charging")}
     if GENERAL_TOPIC.search(t) and not (PRODUCT_SUBJECT.search(t) or find_skus(t, products)):
         return {"action": "silent", "reason": "offtopic"}
     explicit = find_skus(t, products)
@@ -297,16 +292,16 @@ def analyze(text, ctx):
     unknown = unknown_models(t, products)
     if unknown:
         return {"action": "handoff", "reason": "unknown_model",
-                "spoken": "这个型号我这边暂时没有资料，麻烦核对一下型号，稍后由值守同事回复您。"}
+                "spoken": template("unknown_model")}
     if (field in ("weight", "size") and re.search(r"轮子|车轮|拉杆|电池|电芯|充电器", t)):
         return {"action": "handoff", "reason": "component_missing",
-                "spoken": "您问的是部件的参数，我这边需要再核实一下。"}
+                "spoken": template("component_missing")}
     if field is None and not explicit:
         # 「这个」可能指任何事物，不能仅凭代词把闲聊发送给商品模型。
         topic = PRODUCTISH.search(t.replace("这个", "")) or PRODUCT_REQUEST.search(t)
         if topic or re.search(r"这个.{0,8}(?:好用|怎么样|功能|怎么用|特点|卖点|优点|亮点|耐用|耐摔|能装|有多|好不好|适合|值得|实用|好推)", t):
             return {"action": "handoff", "reason": "no_field",
-                    "spoken": "这个问题需要确认后回复，我先记下来，稍后由值守同事答复您。"}
+                    "spoken": template("no_field")}
         return {"action": "silent", "reason": "offtopic"}
 
     # 比较题：显式点名两款，且同字段、同单位、同适用条件才比较
@@ -324,7 +319,7 @@ def analyze(text, ctx):
                     "spoken": f"{a} 是 {_fmt_value(fa)}，{b} 是 {_fmt_value(fb)}；{fa.get('condition') or '同条件'}。",
                     "evidence": [fa["id"], fb["id"]], "reason": "compare"}
         return {"action": "handoff", "reason": "compare_missing",
-                "spoken": "两款对比需要逐项核对，我先记下来，稍后由值守同事答复您。"}
+                "spoken": template("compare_missing")}
 
     subject = active if (confirmed and active) else None
     asked_other = False
@@ -370,20 +365,18 @@ def analyze(text, ctx):
                 if reject:
                     return reject
         if fb and fd and fb.get("speakable", True) and fd.get("speakable", True):
-            detach_word = "可以拆下" if str(fd["value"]).strip().startswith(("可", "能")) else "不能拆下"
-            spoken = (f"{label} 的电池额定能量是 {_fmt_value(fb)}，电池{detach_word}。"
-                      f"能不能带上飞机要按您实际乘坐的航司当天规定和安检判断，我这边不能替航司作保证。")
+            spoken = template("airline").format(商品名=label, 电池能量=_fmt_value(fb), 拆装说明=detach_word(fd))
             if asked_other:
                 spoken = f"您问的是 {subject}，" + spoken
             return {"action": "answer", "sku": subject, "subject_sku": subject, "field": field,
                     "spoken": spoken, "evidence": [fb["id"], fd["id"]], "reason": "airline_partial"}
         return {"action": "handoff", "reason": "airline_missing",
-                "spoken": "登机问题需要按航司规定核对，我先记下来，稍后由值守同事答复您。"}
+                "spoken": template("airline_missing")}
 
     f = facts.get(subject, {}).get(field)
     if not f or not f.get("speakable", True):
         return {"action": "handoff", "reason": f"missing_{field}",
-                "spoken": "这项资料我这边还没核实，请以商品页说明为准，稍后让值守同事回复您。"}
+                "spoken": template("missing")}
     reject = _gate_test(f, ctx)
     if reject:
         return reject

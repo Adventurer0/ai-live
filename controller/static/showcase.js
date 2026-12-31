@@ -6,6 +6,9 @@ const Showcase = (() => {
   let detail, state, form, tab='links', busy=false, conflict=false, serial=0, message='';
   let shelfStamp='',selectedSku='',library=null,clipRequest=0;
   let reference=null,requested=false;
+  let reviewedNotice='';
+  let checking=null;
+  const pendingCoupons=new Map(); // 本场人工回执不写入本机草稿或参考清单
   const dirty = () => !!draft() || !form?.revision;
   const labels = {off:'未启用',idle:'本场已启用',switching:'等待讲解卡',returning:'正在回切',video:'等待画面',
     speaking:'点播讲解中',holding:'等待续播',attention:'请人工核对'};
@@ -14,6 +17,8 @@ const Showcase = (() => {
     '<option value="'+esc(v)+'"'+(v===selected?' selected':'')+'>'+esc(label)+'</option>').join('');
   const name = sku => detail.catalog[sku]?.name || sku;
   function reset(){
+    reviewedNotice='';
+    pendingCoupons.clear();checking=null;el('coupon').close();
     serial++; detail=state=form=null; conflict=busy=false; message='';
     $('sh').hidden=true; el('live').hidden=true; el('verify').checked=false;
     el('m-id').value=el('m-note').value=el('input').value=''; el('m-verify').checked=false;
@@ -47,11 +52,155 @@ const Showcase = (() => {
     controls();
   }
   const byNo = n => form.links.find(b=>b.number===n);
-  const findOffer = (quote, row) => {
-    const money=String(quote||'').match(/(\d+(?:\.\d{1,2})?)\s*元/);
-    return !!money && (!row.price || Number(money[1])===Number(row.price));
-  };
-  const priceLabel = o => (o.price?'¥'+o.price+(o.priceKind==='from'?' 起':o.priceKind==='promotion'?' 活动价':''):'价格待确认');
+  function reviewBanner(){
+    const panel=el('reviews');
+    const html=groups().map(sku=>{
+      const p=detail.catalog[sku];
+      if(!p)return '';
+      const price=!p.quotes.length;
+      const today=catalog?.today;
+      if(!price && p.ready && (p.script_permanent||!today||p.script_until>today))return '';
+      const reason=price?'缺少有效报价':p.ready&&p.script_until===today?'正式稿今天到期':
+        p.script_until&&p.script_until<today?'正式稿已于 '+p.script_until+' 到期':'正式稿待核对';
+      return '<div><span><strong>'+esc(p.name)+'</strong> · '+esc(reason)+'</span>'+
+        '<button type="button" data-fix="'+(price?'price':'script')+'" data-sku="'+esc(sku)+'">'+
+        (price?'填写报价':'核对正式稿')+' ›</button></div>';
+    }).join('');
+    if(panel.innerHTML!==html)panel.innerHTML=html;
+    panel.hidden=!html||state.armed;
+  }
+  function goFix(kind,sku){
+    // 返回时恢复所有链接、短讲和视频。核价凭据只保留在本场内存中。
+    if(!draft())DigiDrafts.update('shop','',structuredClone(form),form.revision);
+    el('verify').checked=false;
+    openCorrection(kind,sku);
+    return true;
+  }
+  function checkFields(error=''){
+    if(!form||state.armed||page!=='sec-switch')return false;
+    const guide=(tab,field,text)=>{
+      tabs(tab);
+      note(text,true);
+      pointAt(field,text);
+      return true;
+    };
+    if(!Number.isInteger(form.seconds)||form.seconds<5||form.seconds>180)
+      return guide('talks',el('seconds'),'最短讲解时长请填 5 到 180 之间的整数秒。');
+    const seen=new Set();
+    for(const [i,b] of form.links.entries()){
+      const n=b.number,p=detail.catalog[b.sku];
+      const field=k=>el('lines').querySelector('[data-row="'+i+'"] [data-field="'+k+'"]');
+      if(!Number.isInteger(n)||n<1||n>999||seen.has(n))
+        return guide('links',field('number'),seen.has(n)?n+' 号重复，请改成未使用的编号或移除重复行。':'请填写 1 至 999 的链接号。');
+      seen.add(n);
+      if(!p)return guide('links',field('sku'),n+' 号请先选择已启用的商品。');
+      if(!p.quotes.length)return goFix('price',b.sku);
+      if(!p.quotes.some(q=>q.quote===b.quote))
+        return guide('links',field('quote'),n+' 号请从商品资料中选择对应套餐的有效报价。');
+      if(!p.ready || (!p.script_permanent && catalog?.today && p.script_until<catalog.today) ||
+          error.includes('核对「'+p.name+'」的正式稿'))return goFix('script',b.sku);
+      if(!form.talks[b.sku]?.trim() || error.includes('「'+p.name+'」需要 1 到 280 字')){
+        const text=[...el('scripts').querySelectorAll('textarea')].find(t=>t.dataset.sku===b.sku);
+        return guide('talks',text,'请为「'+p.name+'」填写 1 到 280 字的共用短讲，只写卖点，不写链接、价格和联系方式。');
+      }
+      const row=state.observed?.find(o=>o.number===n);
+      if(row && b.product_id && b.product_id!==row.id){
+        const target=el('shelf').querySelector('[data-shelf="'+n+'"]');
+        const input=target?.querySelector('[data-coupon],[data-confirm-id]')||target?.querySelector('[data-bind="quote"]');
+        return guide('links',input||field('quote'),n+' 号商品 ID 已变化。请核对新套餐和报价，再确认匹配。');
+      }
+    }
+    return false;
+  }
+  function reviewed(sku,until){
+    reviewedNotice='「'+name(sku)+'」正式稿'+(until?'已核对至 '+until:'长期有效')+'。请核对链接、报价和短讲，再点「保存点播配置」。';
+    tab='links';
+  }
+  const cents = v => /^\d{1,9}(?:\.\d{1,2})?$/.test(v) ? Math.round(Number(v)*100) : NaN;
+  const amount = q => cents(String(q||'').match(/(\d+(?:\.\d{1,2})?)\s*元/)?.[1]);
+  const yuan = v => String(v/100);
+  const findOffer = (quote,row) => Number.isFinite(amount(quote)) && (!row.price || amount(quote)===cents(row.price));
+  const priceLabel = o => o.priceKind==='pair'?'请核对 ¥'+o.price+'、¥'+o.originalPrice:
+    !o.price?'未读到明确价格':(o.priceKind==='coupon'?'券后 ':'')+'¥'+o.price+
+      (o.priceKind==='from'?' 起':o.priceKind==='promotion'?' 活动价':'');
+  const sameBinding = (a,b) => !!a && !!b && ['number','product_id','sku','quote'].every(k=>a[k]===b[k]);
+  function couponFor(o,b){
+    if(!b||b.product_id!==o.id||offlineRows())return null;
+    const check=pendingCoupons.get(o.number);
+    if(sameBinding(check,b)&&check.read_id===state.read_id)return check;
+    return sameBinding(detail.settings.links.find(l=>l.number===o.number),b) && state.coupons?.[o.number] || null;
+  }
+  const matchedRow=(o,b)=>!!(b && b.product_id && b.product_id===o.id && (couponFor(o,b) ||
+    (!['unknown','from','pair'].includes(o.priceKind)&&findOffer(b.quote,o))));
+  const couponLabel=c=>'原价 ¥'+c.original+' − 券 ¥'+c.discount+' = 券后 ¥'+c.final;
+  function calculateCoupon(reset=true){
+    if(!checking)return;
+    if(reset)el('coupon-verified').checked=false;
+    const {row:o,read}=checking;
+    const original=cents(el('original').value), discount=cents(el('discount').value), final=amount(el('coupon-quote').value);
+    let error='';
+    if(!read||read!==state.read_id||state.armed||conflict)error='货架已过期或配置有更新，请重新读取后核对';
+    else if(!(final>0))error='请选择有效的商品和券后报价';
+    else if(!(original>final))error='原价应高于券后报价，请核对套餐';
+    else if(o.priceKind!=='fixed' && o.price && cents(o.price)!==final)error='所选报价与页面金额不符';
+    else if(!(discount>0) || original-discount!==final)error='原价减优惠券应为 ¥'+yuan(final)+'，请核对金额';
+    const out=el('equation');
+    out.classList.toggle('error',!!error);
+    out.textContent=error||couponLabel({original:yuan(original),discount:yuan(discount),final:yuan(final)});
+    el('coupon-ok').disabled=!!error||!el('coupon-verified').checked||busy;
+    return !el('coupon-ok').disabled;
+  }
+  function fillDiscount(){
+    const delta=cents(el('original').value)-amount(el('coupon-quote').value);
+    el('discount').value=delta>0?yuan(delta):'';
+    calculateCoupon();
+  }
+  function fillOffers(){
+    const o=checking.row,b=byNo(o.number),sku=el('coupon-sku').value;
+    const quotes=detail.catalog[sku]?.quotes||[];
+    const pick=quotes.find(q=>o.price && findOffer(q.quote,o) && o.priceKind!=='fixed') ||
+      quotes.find(q=>q.number===o.number) || quotes.find(q=>b?.sku===sku&&b.product_id===o.id&&b.quote===q.quote);
+    el('coupon-quote').innerHTML=options([['','选择报价'],...quotes.map(q=>[q.quote,q.quote])],pick?.quote||'');
+    fillDiscount();
+  }
+  async function openCoupon(o){
+    if(offlineRows()||state.armed||!o.id)return;
+    if(!state.coupons){note('请重启工作台加载券后价核对功能。',true);return}
+    if(!state.read_id){
+      await command('read');
+      if(!state?.read_id||state.armed)return;
+      const current=state.observed.find(r=>r.number===o.number);
+      if(current?.id!==o.id){note('货架已变化，请重新选择商品。',true);return}
+      o=current;
+    }
+    if(!['pair','unknown','fixed','coupon'].includes(o.priceKind)){note('货架价格已更新，请核对最新金额。',true);return}
+    const b=byNo(o.number),c=couponFor(o,b), products=Object.entries(detail.catalog);
+    checking={row:o,read:state.read_id};
+    el('coupon-title').textContent=o.number+' 号 · 核对券后价';
+    el('coupon-item').textContent=o.title+'\nID '+o.id+'　'+priceLabel(o)+
+      (b?.product_id && b.product_id!==o.id?'\n将替换旧绑定 '+b.product_id+' · '+b.quote:'');
+    el('coupon-hint').textContent=(['unknown','fixed'].includes(o.priceKind)?
+      '页面没有显示可核实的券后金额。本场仅人工核价，不能自动切卡。':'只在本场有效，换场或金额变化后需重新核对。')+' 确认后请保存点播配置。';
+    el('coupon-sku').innerHTML=options([['','选择商品'],...products.map(([k,v])=>[k,v.name])],
+      b?.sku||(products.length===1?products[0][0]:''));
+    const original=o.originalPrice||(o.priceKind==='fixed'?o.price:'');
+    el('original').readOnly=!!original;
+    el('original').value=original||c?.original||'';
+    fillOffers();
+    el('coupon').showModal();
+  }
+  function acceptCoupon(){
+    if(!calculateCoupon(false))return;
+    const {row:o,read}=checking,sku=el('coupon-sku').value,quote=el('coupon-quote').value;
+    const b={number:o.number,product_id:o.id,sku,quote};
+    const check={...b,verified:true,read_id:read,original:el('original').value,
+      discount:el('discount').value,final:yuan(amount(quote)),manual:['fixed','unknown'].includes(o.priceKind)};
+    pendingCoupons.set(o.number,check);
+    form.links=form.links.filter(r=>r.number!==o.number).concat(b).sort((x,y)=>x.number-y.number);
+    form.talks[sku]??=detail.catalog[sku].sample;
+    el('coupon').close();checking=null;shelfStamp='';editLines();change();
+    note(o.number+' 号已核对，'+couponLabel(check)+'。请点「保存点播配置」。');
+  }
   // 参考文件只能为本机编辑提供选项。禁止将文件内容写回接收状态、授权凭证或本场核对页。
   const offlineRows = () => !state?.observed?.length && !state?.armed && reference;
   const editorRows = () => offlineRows()?.rows || state?.observed || [];
@@ -66,9 +215,10 @@ const Showcase = (() => {
       priceKind=priceKind??(price?'fixed':'unknown');
       originalPrice=originalPrice??'';
       const money=s=>typeof s==='string'&&/^\d{1,9}(?:\.\d{1,2})?$/.test(s);
-      if(!['fixed','promotion','from','unknown'].includes(priceKind)||
+      if(!['fixed','promotion','coupon','pair','from','unknown'].includes(priceKind)||
          (priceKind==='unknown'?price!=='':!money(price))||
-         (originalPrice!==''&&(!money(originalPrice)||priceKind!=='promotion'||+originalPrice<=+price)))throw Error();
+         (priceKind==='pair'&&!originalPrice)||
+         (originalPrice!==''&&(!money(originalPrice)||!['promotion','coupon','pair'].includes(priceKind)||+originalPrice<=+price)))throw Error();
       return {number,id,title,price,priceKind,originalPrice};
     }).sort((a,b)=>a.number-b.number);
   }
@@ -117,32 +267,36 @@ const Showcase = (() => {
       !rows.length?(state.connected?'读取仅用于核对商品，不会点击讲解。':'登录接通后可直接读取，也可先载入本机清单。'):'清单只包含商品编号、标题、ID 和页面价格。';
     el('sync-list').disabled=busy||!state.connected||state.armed;
     el('shelf-panel').hidden=state.armed;
-    const key=JSON.stringify([!!offline,rows,form.links,form.video.playlists,form.video.folder,detail.catalog,detail.video.files,state.read_id,form.revision]);
+    const key=JSON.stringify([!!offline,rows,form.links,form.video.playlists,form.video.folder,detail.catalog,detail.video.files,state.read_id,state.coupons,form.revision]);
     if(shelfStamp===key) return;
     shelfStamp=key;
-    const verified=rows.filter(o=>{const b=byNo(o.number);return b && b.product_id && b.product_id===o.id && findOffer(b.quote,o) && !['unknown','from'].includes(o.priceKind)}).length;
+    const verified=rows.filter(o=>matchedRow(o,byNo(o.number))).length;
     el('shelf-count').textContent=rows.length?'共 '+rows.length+' 件 · '+(offline?'已选 ':'已匹配 ')+verified+' 件'+(!offline&&!state.read_id&&!state.armed?' · 列表待刷新':''):'只读取，不操作讲解';
     const skuList=Object.entries(detail.catalog).map(([k,p])=>[k,p.name+(p.ready?'':' · 待核稿')]);
     el('shelf').innerHTML=rows.map(o=>{
       const n=o.number,b=byNo(n),product=b && detail.catalog[b.sku], moved=!!b?.product_id&&b.product_id!==o.id;
       const matched=b && !moved && findOffer(b.quote,o);
-      const fixed=!['from','unknown'].includes(o.priceKind);
-      const ok=!!(matched&&fixed&&b.product_id&&b.product_id===o.id);
-      const conflict=moved?'商品 ID 变化':!fixed?(o.priceKind==='from'?'起价 · 仅人工':'需人工核价'):b&&!matched&&b.quote?'报价不符':b&&!ok?'待确认':'';
+      const fixed=!['from','unknown','pair'].includes(o.priceKind);
+      const ok=matchedRow(o,b),c=couponFor(o,b);
+      const canCheck=!offline&&o.id&&(['unknown','pair'].includes(o.priceKind)||o.priceKind==='coupon'&&o.originalPrice||
+        o.priceKind==='fixed'&&b?.quote&&cents(o.price)>amount(b.quote));
+      const conflict=ok?'':moved?'商品 ID 变化':!fixed?(o.priceKind==='from'?'起价 · 仅人工':'需人工核价'):b&&!matched&&b.quote?'报价不符':b&&!ok?'待确认':'';
       const playlist=product?form.video.playlists?.[b.sku]:null;
       const length=product?(playlist??detail.video.files?.[b.sku]??[]).length:0;
       const liveClass=conflict&&b?' is-conflict':ok?' is-bound':'';
-      const quotes=(product?.quotes||[]).map(v=>[v.quote,v.quote+(findOffer(v.quote,o)?'':' · 价不同')]);
+      const quotes=(product?.quotes||[]).map(v=>[v.quote,v.quote+(findOffer(v.quote,o)||c&&v.quote===b.quote?'':' · 价不同')]);
       return '<div class="shelf-row'+liveClass+'" data-shelf="'+n+'">'+
         '<div class="shelf-no"><b>'+n+'</b><small>'+(o.active?'讲解中':'号链接')+'</small></div>'+
         '<div class="shelf-name"><strong>'+esc(o.title)+'</strong><small>'+(o.id?'ID '+esc(o.id):'无商品 ID')+'</small>'+
-        '<span>'+esc(priceLabel(o))+'</span>'+(o.originalPrice?' <del>¥'+esc(o.originalPrice)+'</del>':'')+'</div>'+
+        (c?'<span>'+esc(couponLabel(c))+'</span>':
+          '<span class="'+(!fixed?'shelf-unpriced':'')+'">'+esc(priceLabel(o))+'</span>'+(fixed&&o.originalPrice?' <del>¥'+esc(o.originalPrice)+'</del>':''))+'</div>'+
         '<div class="shelf-pair"><label><span>本机商品</span><select aria-label="'+n+'号本机商品" data-bind="sku">'+
         options([['','不绑定'],...skuList],b?.sku||'')+'</select></label><label><span>已核对报价</span>'+
         '<select aria-label="'+n+'号报价" data-bind="quote" '+(!product?'disabled':'')+'>'+
         options([['','选择报价'],...quotes],b?.quote||'')+'</select></label></div>'+
-        '<div class="shelf-options"><small>'+(ok?(offline?'待现场复核':'已匹配'):esc(conflict||'未绑定'))+'</small>'+
-        (b&&o.id&&!ok&&fixed&&findOffer(b.quote,o)?'<button type="button" data-confirm-id>'+(offline?'选作参考':moved?'重新匹配':'确认匹配')+'</button>':'')+
+        '<div class="shelf-options"><small>'+(ok?(offline?'待现场复核':c?.read_id?'已核价 · 待保存':c?.manual?'已核价 · 仅人工':c?'本场已核价':'已匹配'):esc(conflict||'未绑定'))+'</small>'+
+        (canCheck?'<button type="button" data-coupon>'+(c?'重新核价':'核对券后价')+'</button>':'')+
+        (b&&o.id&&!ok&&fixed&&!canCheck&&findOffer(b.quote,o)?'<button type="button" data-confirm-id>'+(offline?'选作参考':moved?'重新匹配':'确认匹配')+'</button>':'')+
         (product?'<button type="button" data-pick-video>'+ (playlist?'自选':'视频')+' · '+length+' 条</button>':
         '<a href="#sec-studio">录入商品 ›</a>')+'</div></div>';
     }).join('');
@@ -154,6 +308,7 @@ const Showcase = (() => {
     const n=Number(row.dataset.shelf),o=editorRows().find(r=>r.number===n);
     if(!o)return;
     let b=byNo(n);
+    if(event.target.closest('[data-coupon]')){openCoupon(o);return}
     if(event.target.closest('[data-pick-video]') && b){
       selectedSku=b.sku;tabs('video');drawPlaylist();listVideos();return;
     }
@@ -175,7 +330,7 @@ const Showcase = (() => {
       b.quote=event.target.value;
       if(o.id&&!b.product_id&&findOffer(b.quote,o)) b.product_id=o.id;
     }else return;
-    editLines();change();
+    pendingCoupons.delete(n);editLines();change();
   }
   function drawPlaylist(){
     if(!form || !detail) return;
@@ -261,7 +416,7 @@ const Showcase = (() => {
       const bound=form.links.filter(r=>r.sku===sku).map(r=>r.number+' 号').join('、');
       const p=detail.catalog[sku];
       return '<div class="sh-talk"><label for="sh-text-'+i+'"><strong>'+esc(name(sku))+'</strong>　'+
-        esc(bound)+' 共用 · '+esc(p?.ready ? '讲稿有效至 '+p.script_until : '请先核对正式讲稿')+'</label>'+
+        esc(bound)+' 共用 · '+esc(p?.ready ? (p.script_permanent?'讲稿长期有效':'讲稿有效至 '+p.script_until) : '请先核对正式讲稿')+'</label>'+
         '<textarea id="sh-text-'+i+'" data-sku="'+esc(sku)+'" maxlength="280" rows="4" placeholder="只填写卖点，不写链接号或价格">'+
         esc(form.talks[sku]||'')+'</textarea></div>';
     }).join('') || '<p class="hint">请先添加链接和商品。</p>';
@@ -279,8 +434,9 @@ const Showcase = (() => {
     const lines=observed.filter(o=>form.links.some(b=>b.number===o.number));
     const html=observed.map(o=>{
       const b=form.links.find(r=>r.number===o.number);
-      const label=b ? name(b.sku)+' · '+b.quote : '未绑定，不参与点播';
-      const result=o.active ? badge('讲解中','ok') : o.canStart ? badge('可讲解') : badge('不可用','warn');
+      const c=couponFor(o,b);
+      const label=b ? name(b.sku)+' · '+b.quote+(c?' · '+couponLabel(c):'') : '未绑定，不参与点播';
+      const result=c?.manual?badge('仅人工','warn'):state.conflicts?.[o.number]?badge('待核对','warn'):o.active ? badge('讲解中','ok') : o.canStart ? badge('可讲解') : badge('不可用','warn');
       return '<div><strong>'+o.number+' 号</strong><span>'+esc(o.title)+' · '+esc(priceLabel(o))+(o.id?' · ID '+esc(o.id):'')+
         '<small>'+esc(label)+'</small></span>'+result+'</div>';
     }).join('');
@@ -293,6 +449,7 @@ const Showcase = (() => {
       else if(conflict){issue='配置或商品资料已有更新，请重新读取。'}
       else if(dirty()){issue='请先保存点播配置，再逐行核对。'}
       else if(warnings.length){issue=warnings[0];remedy='核对货架';target='links'}
+      else if(lines.some(o=>couponFor(o,byNo(o.number))?.manual)){issue='助手未显示可核实的券后金额。请重新读取货架，或使用人工讲解。';remedy='核对货架';target='links'}
       else if(!form.video.enabled){issue='背景输出尚未开启。没有视频时会显示中性底。';remedy='开启背景输出';target='enable'}
       else if(!state.video.ready){issue='等待背景输出。请保持背景窗口可见，合成模式请检查虚拟摄像头。';remedy='检查背景视频';target='video'}
       else if(!form.links.length){issue='请至少绑定一个本场商品。';remedy='添加链接';target='links'}
@@ -307,10 +464,11 @@ const Showcase = (() => {
     el('remedy-btn').dataset.target=target;
     el('arm').disabled=busy || warnings.length>0 || dirty() || conflict || !el('verify').checked || !state.read_id ||
       !state.connected || !state.video.ready || !form.video.enabled || !lines.length ||
-      missing.length>0 || !lines.some(r=>r.active) || lines.some(r=>!(r.active||r.canStart));
+      missing.length>0 || !lines.some(r=>r.active) || lines.some(r=>couponFor(r,byNo(r.number))?.manual||!(r.active||r.canStart));
   }
   function controls(){
     if(!state || !form) return;
+    reviewBanner();
     const active=state.armed;
     el('edit').disabled=active || busy;
     el('actions').hidden=active;
@@ -341,6 +499,11 @@ const Showcase = (() => {
     if(!data) return;
     const old=state;
     state=data;
+    if(old && old.read_id!==data.read_id){
+      if(pendingCoupons.size)note('货架已刷新或过期，尚未保存的券后价需要重新核对。',true);
+      pendingCoupons.clear();shelfStamp='';
+      if(checking)calculateCoupon();
+    }
     if(!data.connected)requested=false;
     if(data.armed||data.observed?.length){reference=null;requested=true}
     const n=data.current, v=data.video, active=data.armed;
@@ -354,6 +517,13 @@ const Showcase = (() => {
     el('live').classList.toggle('sh-error',!!caution||data.phase==='attention');
     el('live').textContent=(active?'弹幕点播 · ':'')+(caution || data.message || nameOfPhase)+
       (active?'　背景 '+status+(data.queue.length?'　排队 '+data.queue.map(i=>i+' 号').join('、'):''):'')+'　查看商品切换 ›';
+    const review=page==='sec-live' && !active && latest?.card?.needs_review;
+    el('live').href=review?'#sec-studio':'#sec-switch';
+    if(review){
+      el('live').hidden=false;
+      el('live').classList.add('sh-error');
+      el('live').textContent='「'+(latest.card.name||latest.card.sku)+'」正式稿未核对或已过期　核对正式稿 ›';
+    }
     if(active && n && latest?.card?.confirmation_kind==='assistant'){
       $('p-card').textContent=n+' 号 · '+(latest.card.name||latest.card.sku);
     }
@@ -411,17 +581,27 @@ const Showcase = (() => {
       const result=await api('/v1/showcase');
       if(id!==serial || !authed || busy)return;
       if(force)note();
-      apply(result);readWhenReady();
+      apply(result);
+      if(reviewedNotice){
+        note(reviewedNotice);reviewedNotice='';
+        requestAnimationFrame(()=>el('alert').scrollIntoView({block:'center'}));
+      }else readWhenReady();
     }catch(err){if(id===serial)feedback('点播设置读取失败 · '+err.message,true)}
   }
   async function command(action,other={}){
     if(busy || !detail)return;
+    clearFieldIssue();
+    if(['save','arm','plan'].includes(action) && checkFields())return;
     const id=++serial;
     if(action==='read')requested=true;
     busy=true;note(action==='read'?'正在读取本场货架…':'');controls();
     const commit=DigiDrafts.snapshot('shop');
     try{
       const body={...other,action,revision:form.revision};
+      if(action==='save' && pendingCoupons.size){
+        body.read_id=state.read_id;
+        body.coupon_checks=[...pendingCoupons.values()].filter(c=>c.read_id===state.read_id&&sameBinding(c,byNo(c.number)));
+      }
       const out=await api('/v1/showcase',body);
       if(id!==serial||!authed)return;
       if(action==='plan'){
@@ -429,7 +609,7 @@ const Showcase = (() => {
         el('result').textContent=(out.switch?'会切卡 · ':'')+out.plan+'　预览未操作平台，也未播音。';
         return;
       }
-      if(action==='save') commit();
+      if(action==='save'){pendingCoupons.clear();commit()}
       apply(out);
       if(action==='read') note(out.message);
       if(action==='disable')note(out.message);
@@ -442,7 +622,11 @@ const Showcase = (() => {
       if(action==='refresh_video')feedback('素材匹配已更新。');
       if(action==='arm')note(out.message);
     }catch(err){
-      if(id===serial){note(err.message,true);feedback(err.message,true);el('verify').checked=false;}
+      if(id===serial){
+        el('verify').checked=false;
+        const guided=['save','arm','plan'].includes(action)&&checkFields(err.message);
+        if(!guided){note(err.message,true);feedback(err.message,true);}
+      }
     }finally{
       if(id===serial){busy=false;controls();refresh();}
     }
@@ -456,6 +640,22 @@ const Showcase = (() => {
     }
   }
   function mount(){
+    el('live').onclick=e=>{
+      if(el('live').hash!=='#sec-studio' || !latest?.card?.needs_review)return;
+      e.preventDefault();
+      openCorrection('script',latest.card.sku,!!latest.card.shelf_warning);
+    };
+    el('reviews').onclick=e=>{
+      const button=e.target.closest('[data-fix]');
+      if(button&&!busy&&!state.armed)goFix(button.dataset.fix,button.dataset.sku);
+    };
+    el('coupon-sku').onchange=fillOffers;
+    el('coupon-quote').onchange=el('original').oninput=fillDiscount;
+    el('discount').oninput=()=>calculateCoupon();
+    el('coupon-verified').onchange=()=>calculateCoupon(false);
+    el('coupon-close').onclick=el('coupon-cancel').onclick=()=>el('coupon').close();
+    el('coupon').onclose=()=>{checking=null};
+    el('coupon-ok').onclick=acceptCoupon;
     document.querySelectorAll('[data-sh-tab]').forEach(b=>b.onclick=()=>tabs(b.dataset.shTab));
     el('add').onclick=()=>{
       const used=new Set(form.links.map(r=>r.number));let number=1;while(used.has(number)) number++;
@@ -500,12 +700,14 @@ const Showcase = (() => {
     el('lines').onclick=e=>{
       const b=e.target.closest('[data-remove]');
       if(!b)return;
+      pendingCoupons.delete(form.links[Number(b.dataset.remove)].number);
       form.links.splice(Number(b.dataset.remove),1);editLines();change();
     };
     el('lines').oninput=e=>{
       const row=e.target.closest('[data-row]'),field=e.target.dataset.field;
       if(!row || !field)return;
       const r=form.links[Number(row.dataset.row)];
+      pendingCoupons.delete(r.number);
       r[field]=field==='number'?Number(e.target.value):e.target.value;
       if(field==='number'||field==='sku')delete r.product_id;
       if(field==='sku'){
@@ -550,7 +752,7 @@ const Showcase = (() => {
       evidence:el('m-note').value,card_id:el('m-id').value,card_epoch:detail.card_epoch});
     el('reload').onclick=()=>{
       if(draft()&&!confirm('丢弃本机点播草稿，重新读取已保存的配置？'))return;
-      DigiDrafts.saved('shop');load(true);
+      pendingCoupons.clear();DigiDrafts.saved('shop');load(true);
     };
     el('folder-btn').onclick=()=>bridge?.postMessage('choose-clips');
     el('show').onclick=()=>command('show_video');
@@ -560,5 +762,5 @@ const Showcase = (() => {
       setFolder(e.data.slice(6));updateFilm();change();listVideos();
     });
   }
-  return {mount,draw,load,reset};
+  return {mount,draw,load,reset,reviewed};
 })();

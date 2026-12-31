@@ -32,7 +32,8 @@ class DashboardTest(unittest.TestCase):
         self.engine.session_info.return_value = [{"sessionid": 0, "transport": "virtualcam", "speaking": True}]
         self.probe = self.dashboard.EngineProbe(self.engine)
         self.runtime = SimpleNamespace(engine=self.engine, dashboard_probe=self.probe,
-                                       playout=SimpleNamespace(snapshot=lambda: {"loop": False}))
+                                       playout=SimpleNamespace(snapshot=lambda: {"loop": False},
+                                                               script_position=lambda sku, cursor: None))
         self.enterContext(patch.object(self.web, "STATE", self.runtime))
         self.enterContext(patch.object(self.web, "OPERATOR_PASSWORD", "dashboard-test"))
         self.addCleanup(self.wait_probe)

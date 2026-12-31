@@ -10,11 +10,13 @@ async function run(browser) {
   const page = await browser.newPage({viewport:{width:1280,height:720}});
   page.setDefaultTimeout(4200);
   const errors = [], writes = [], requests = [];
+  let jobFail=false, uploads=0;
   let loggedIn = false, fail = false, slow = false, inFlight = 0, peak = 0;
   const sample = {
-    state:{room:'room-42', mode:'rehearsal', stage:{leased:true,sessionid:'0',state:'live'},
-      lease_age:3, queue:[], run:{}, playout:{loop:true,current:{kind:'script_batch',text:'讲解测试'}},
-      card:{sku:'A09',platform_state:'confirmed'},card_mode:'mock',switches:[],stats:{catalog_version:1},
+    state:{room:'room-42', mode:'rehearsal', stage:{leased:true,sessionid:'0',state:'live',session_epoch:5},
+      lease_age:3, queue:[], run:{run_epoch:8}, playout:{loop:true,current:{kind:'script',text:'讲解测试'}},
+      live_tools:{paragraph:1,cursor:1},
+      card:{sku:'A09',platform_state:'confirmed',card_epoch:3},card_mode:'mock',switches:[],stats:{catalog_version:1},
       config:{voice_id:'zh-CN-XiaoxiaoNeural',avatar_id:'',break_in:{enabled:true,soft:false}}},
     health:{transport:'virtualcam',engine_reachable:true,engine_speaking:true},
     caps:{can_request:true,can_verify:true,mode:'mock'}, dm:{receiver:{running:true},config:{}},
@@ -29,10 +31,20 @@ async function run(browser) {
   page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url()), key = url.pathname;
-    if (key === '/control.html' || ['/static/style.css','/static/control.js','/static/dashboard.js','/static/workspace.js','/static/importer.js','/static/showcase.js'].includes(key)) {
+    if (key === '/control.html' || ['/static/style.css','/static/control.js','/static/dashboard.js','/static/workspace.js','/static/importer.js','/static/showcase.js','/static/replies.js','/static/avatar_jobs.js'].includes(key)) {
       return route.fulfill({path:path.join(__dirname,'../static',path.basename(key))});
     }
     requests.push(key);
+    if (key==='/v1/avatars/tasks' && jobFail)
+      return route.fulfill({status:503,json:{error:'引擎离线'}});
+    if (key==='/v1/avatars/generate') {
+      uploads++;
+      assert.match(req.headers()['content-type'],/^multipart\/form-data/);
+      assert.match(req.postDataBuffer().toString(),/sample_host/);
+      await new Promise(resolve=>setTimeout(resolve,200));
+      routes['/v1/avatars/tasks'].tasks.unshift({task_id:'new',avatar_id:'sample_host',model_type:'wav2lip',progress:0,status:'pending'});
+      return route.fulfill({status:202,json:{code:0,data:{task_id:'new'}}});
+    }
     if (req.method() === 'POST') {
       const data = req.postDataJSON();
       writes.push([key,data]);
@@ -51,6 +63,16 @@ async function run(browser) {
         return route.fulfill({json:{ok:true,interaction}});
       }
       if (key === '/v1/playout/actions') sample.state.playout.paused = data.action === 'pause';
+      if (key === '/v1/playout/say') {
+        routes['/v1/utterances'].utterances=[{id:'u1',kind:'direct',state:'played',text:data.text}];
+        return route.fulfill({status:202,json:{ok:true,id:'u1',wait:data.timing==='after'}});
+      }
+      if (key === '/v1/catalog/scripts/line') {
+        const cat = routes['/v1/catalog'];
+        cat.scripts[data.index].text = data.text;
+        sample.state.stats.catalog_version = ++cat.version;
+        return route.fulfill({json:{ok:true,version:cat.version,index:data.index,text:data.text}});
+      }
       return route.fulfill({json:{ok:true,answer:'测试回复'}});
     }
     if (key === '/v1/dashboard') {
@@ -72,6 +94,50 @@ async function run(browser) {
   assert.equal(await page.innerText('#p-stage'),'虚拟摄像头');
   assert.equal(await page.locator('#quick-send').evaluate(el=>el.getBoundingClientRect().bottom<=innerHeight),true);
   assert.ok(requests.every(key=>key === '/v1/dashboard' || key === '/v1/login'));
+  if (process.env.UI_SHOTS) await page.screenshot({path:path.join(process.env.UI_SHOTS,'say.png')});
+  const raw = '想看三号链接？这一句直接说出来。';
+  await page.fill('#say-text',raw);
+  await page.press('#say-text','Control+Enter');
+  await page.waitForSelector('#say-note:text("已完成")');
+  assert.deepEqual(writes.at(-1),['/v1/playout/say',{text:raw,timing:'now',sku:'A09',room_id:'room-42',
+    card_epoch:3,catalog_version:1,session_epoch:5,run_epoch:8}]);
+  assert.equal(await page.inputValue('#say-text'),'');
+  await page.fill('#say-text','等这一段结束。');
+  await page.click('#say-after');
+  await page.waitForSelector('#say-note:text("已完成")');
+  assert.equal(writes.at(-1)[1].timing,'after');
+  const cat = routes['/v1/catalog'];
+  cat.products[0].script_review = {valid:true,until:'2099-01-01',version:1};
+  cat.scripts = ['开场','讲解测试','下一段'].map(text=>({sku:'A09',text}));
+  await page.click('#mode-edit');
+  await page.waitForSelector('#line-text:read-write');
+  assert.equal(await page.inputValue('#line-select'),'1');
+  await page.selectOption('#line-select','2');
+  await page.fill('#line-text','新的一段');
+  await page.click('#btn-refresh');
+  await page.waitForTimeout(150);
+  assert.equal(await page.inputValue('#line-text'),'新的一段');
+  assert.ok(await page.isDisabled('#line-save'));
+  await page.check('#line-approved');
+  if (process.env.UI_SHOTS) await page.screenshot({path:path.join(process.env.UI_SHOTS,'edit.png')});
+  await page.click('#line-save');
+  await page.waitForSelector('#line-note:text("已保存")');
+  assert.deepEqual(writes.at(-1),['/v1/catalog/scripts/line',{text:'新的一段',index:2,sku:'A09',
+    expected_version:1,card_epoch:3,approved_until:'2099-01-01'}]);
+  await page.click('#line-locate');
+  assert.equal(await page.inputValue('#line-text'),'讲解测试');
+  await page.fill('#line-text','保留本机草稿');
+  sample.state.stats.catalog_version = ++cat.version;
+  await page.click('#btn-refresh');
+  await page.waitForSelector('#line-note:text("原稿或商品已变化")');
+  assert.equal(await page.inputValue('#line-text'),'保留本机草稿');
+  assert.ok(await page.isDisabled('#line-save'));
+  page.once('dialog',dialog=>dialog.accept());
+  await page.click('#line-reload');
+  await page.waitForSelector('#line-text:read-write');
+  await page.click('#mode-say');
+  cat.scripts=[];
+  delete cat.products[0].script_review;
   await page.fill('#quick-text','多重？');
   await page.click('#quick-send button');
   await page.waitForSelector('#quick-status:text("测试回复")');
@@ -79,6 +145,10 @@ async function run(browser) {
   assert.equal(writes.at(-1)[1].source,'manual');
   await page.click('#btn-pause');
   await page.waitForSelector('#p-playout:text("排播已暂停")');
+  await page.fill('#say-text','只写不播');
+  assert.ok(await page.isDisabled('#say-now'));
+  assert.ok(await page.isDisabled('#say-after'));
+  await page.fill('#say-text','');
   await page.click('#btn-resume');
   await page.waitForSelector('#p-playout:text("正在讲解")');
 
@@ -112,6 +182,53 @@ async function run(browser) {
   await page.click('#btn-refresh');
   await page.waitForSelector('#p-playout:text("等待播报")');
   assert.ok(await page.isEnabled('#btn-loop-on'));
+  sample.shop={connected:true,script_warnings:{A09:'2 号商品 ID 已变化'},conflicts:{2:'2 号商品 ID 已变化'},
+    observed:[],queue:[],video:{},phase:'off',armed:false};
+  sample.state.playout.loop=true;
+  sample.state.card.script_fact_notice='价格资料已过期';
+  await page.click('#btn-refresh');
+  await page.waitForSelector('#fact-expiry-alert:has-text("价格资料已过期")');
+  delete sample.state.card.script_fact_notice;
+  await page.waitForSelector('#p-playout:text("等待核对货架")');
+  await page.fill('#say-text','保留输入');
+  assert.ok(await page.isDisabled('#say-now') && await page.isDisabled('#say-after'));
+  assert.match(await page.innerText('#script-line'),/商品 ID 已变化.*自动续讲/);
+  assert.match(await page.innerText('#loop-state'),/等待核价/);
+  assert.ok(await page.isVisible('#sh-live'));
+  if(process.env.UI_SHOTS)await page.screenshot({path:path.join(process.env.UI_SHOTS,'blocked.png')});
+  // 演练状态允许非正式稿，但点播配置仍要求核对。直接定位当前商品，不改变循环。
+  const beforeReview=writes.length;
+  cat.products[0].status='active';
+  cat.scripts=[{sku:'A09',text:'待核对的正文。'}];
+  sample.state.stats.catalog_version=++cat.version;
+  sample.state.card.script_ready=true;
+  sample.shop.script_warnings.A09='商品资料已更新，请在「商品切换」重新核对讲稿和报价并保存';
+  await page.click('#btn-refresh');
+  await page.waitForSelector('#sh-live:has-text("核对正式稿")');
+  assert.match(await page.innerText('#loop-state'),/等待核稿/);
+  await page.click('#sh-live');
+  await page.waitForSelector('#script-approved:focus');
+  assert.equal(await page.inputValue('#script-sku'),'A09');
+  assert.match(await page.innerText('#script-review-help'),/可能自动续讲/);
+  assert.equal(writes.length,beforeReview);
+  cat.scripts=[];
+  delete cat.products[0].status;
+  delete sample.state.card.script_ready;
+  sample.state.stats.catalog_version=++cat.version;
+  await open('live');
+  sample.state.playout.loop=false;
+  await page.click('#btn-refresh');
+  await page.waitForSelector('#btn-loop-on:visible');
+  assert.ok(await page.isDisabled('#btn-loop-on'));
+  sample.shop.script_warnings={A11:'另一件商品核价中'};
+  await page.click('#btn-refresh');
+  await page.waitForSelector('#btn-loop-on:enabled');
+  assert.equal(await page.inputValue('#say-text'),'保留输入');
+  assert.ok(await page.isEnabled('#say-now'));
+  await page.fill('#say-text','');
+  delete sample.shop;
+  await page.click('#btn-refresh');
+  await page.waitForSelector('#p-playout:text("等待播报")');
   // Native desktop channel sign-in, staged consent, drafts and actual delivery indicators.
   sample.dm.desktop=true;
   sample.dm.receiver={running:false};
@@ -198,6 +315,68 @@ async function run(browser) {
   await page.fill('#fact-value','previous');
   await page.selectOption('#fact-sku','A11');
   assert.equal(await page.inputValue('#fact-value'),'');
+  routes['/v1/config'].llm={api_key_set:true,model:'deepseek-v4.1-flash',temperature:0};
+  routes['/v1/config'].tts={api_key_set:true};
+  await open('models');
+  await page.waitForSelector('#llm-clear-wrap:visible');
+  assert.equal(await page.inputValue('#llm-temp'),'0');
+  assert.match(await page.innerText('#llm-thinking-hint'),/优先请求关闭/);
+  await page.selectOption('#llm-thinking','disabled');
+  await page.check('#llm-clear');
+  assert.ok(await page.isDisabled('#llm-key'));
+  const total=writes.length;
+  await page.click('#btn-llm-test');
+  await page.waitForSelector('#llm-msg:text("尚未保存")');
+  assert.equal(writes.length,total);
+  if(process.env.UI_SHOTS)await page.screenshot({path:path.join(process.env.UI_SHOTS,'model-options.png')});
+  await page.click('#btn-llm-save');
+  await page.waitForSelector('#llm-msg:text("已保存")');
+  assert.equal(writes.at(-1)[1].thinking,'disabled');
+  assert.equal(writes.at(-1)[1].temperature,0);
+  assert.equal(writes.at(-1)[1].clear_api_key,true);
+  assert.ok(await page.isHidden('#tts-rate-wrap'));
+  await page.selectOption('#tts-format','pcm');
+  await page.selectOption('#tts-rate','16000');
+  await page.check('#tts-clear');
+  await page.click('#btn-tts-save');
+  await page.waitForSelector('#tts-msg:text("已保存")');
+  assert.equal(writes.at(-1)[1].pcm_rate,16000);
+  assert.equal(writes.at(-1)[1].clear_api_key,true);
+  routes['/v1/config'].avatar_limits={musetalk:'请先配置 MuseTalk 权重'};
+  const jobs=routes['/v1/avatars/tasks'].tasks;
+  jobs.push({task_id:'old',avatar_id:'previous',model_type:'musetalk',status:'failed',error_msg:"No module named 'face_detection'",progress:0});
+  await open('avatar');
+  await page.waitForSelector('#avatar-model-note:has-text("权重")');
+  assert.equal(await page.locator('#avatar-model option[value="musetalk"]').evaluate(o=>o.disabled),true);
+  await page.waitForSelector('.avatar-job.error:has-text("缺少人脸检测组件")');
+  await page.fill('#avatar-id','sample_host');
+  await page.setInputFiles('#avatar-video',{name:'example.mp4',mimeType:'video/mp4',buffer:Buffer.alloc(4096)});
+  await page.click('#btn-avatar-generate');
+  await page.waitForSelector('#avatar-upload progress');
+  assert.ok(await page.isDisabled('#btn-avatar-generate'));
+  await page.waitForSelector('.avatar-job:has-text("排队中") progress[value="0"]');
+  assert.equal(uploads,1);
+  Object.assign(jobs[0],{status:'processing',progress:63});
+  await page.waitForSelector('#avatar-tasks-body progress[value="63"]',{timeout:5500});
+  assert.ok(await page.isDisabled('#btn-engine-restart'));
+  await page.click('#avatar-jump');
+  if(process.env.UI_SHOTS)await page.screenshot({path:path.join(process.env.UI_SHOTS,'avatar-progress.png')});
+  jobFail=true;
+  await page.click('#avatar-refresh-jobs');
+  await page.waitForSelector('#avatar-poll:has-text("保留上次进度")');
+  assert.ok(await page.isVisible('#avatar-tasks-body progress[value="63"]'));
+  jobFail=false;
+  delete jobs[0].progress;
+  await page.click('#avatar-refresh-jobs');
+  await page.waitForSelector('#avatar-tasks-body progress:not([value])');
+  routes['/v1/config'].avatars=[{id:'sample_host',name:'sample_host',frames:52,has_coords:true}];
+  jobs[0].status='completed';
+  await page.click('#avatar-refresh-jobs');
+  await page.waitForSelector('.avatar-job.complete progress[value="100"]');
+  assert.ok(await page.isEnabled('#btn-engine-restart'));
+  await page.waitForSelector('[data-avatar="sample_host"]');
+  assert.equal(uploads,1);
+  assert.ok(!writes.some(([key])=>['/v1/avatars/select','/v1/engine/restart'].includes(key)));
   for (const width of [1360,390]) {
     await page.setViewportSize({width,height:820});
     for (const id of ['avatar','models','audit','danmaku','comments','switch','queue','studio','catalog','system','live']) {

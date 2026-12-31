@@ -22,10 +22,10 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import avatars, collector, danmaku, dashboard, edge_tts, interaction, live_http, llm, realtime, script_import, store, tts
+from . import avatars, collector, danmaku, dashboard, edge_tts, interaction, live_http, llm, realtime, script_import, store, tts, reply_rules
 from .engine import Engine, EngineError
 from .qa import analyze
-from . import links, scenery, shop_bridge, showcase
+from . import links, model_settings, scenery, shop_bridge, showcase
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "static"
@@ -163,7 +163,7 @@ def _build_reply(text, ctx, cfg, result, source, *, rid=None, session=None, canc
             # 不在收件箱或审计中回显上游原始响应，保留规则的原始依据。
             provider = "llm_fallback"
         if provider in ("llm_fallback", "llm_blocked", "llm_timeout"):
-            result = interaction.fallback(text, ctx, result)
+            result = interaction.fallback(text, ctx, result, cfg)
         model_ms = None if cached else round((time.monotonic() - started) * 1000)
     return result, provider, model_ms, model_ctx
 
@@ -178,11 +178,12 @@ def _resolve(text, ctx, cfg):
         parsed = links.parse(text)
         if parsed:
             rows = director.shelf()
+            bound = director.bindings
             # 未授权切卡时也不能把新货架上的编号当作上一次的套餐。
-            if any(n not in director.bindings or shop_bridge.mismatch(rows.get(n), director.bindings[n])
+            if any(n not in bound or shop_bridge.mismatch(rows.get(n), bound[n])
                    for n in parsed["numbers"]):
                 return {"action": "silent", "reason": "shelf_mismatch"}
-            result = links.resolve(parsed, director.bindings, ctx, cfg)
+            result = links.resolve(parsed, bound, ctx, cfg)
             if result is not None:
                 return result
         if director.script_warning(ctx.get("active_sku")) and links._PRICE.search(text):
@@ -191,6 +192,8 @@ def _resolve(text, ctx, cfg):
         if director.phase in ("switching", "returning", "video"):
             return {"action": "silent", "reason": "switch_pending"}
         parsed = links.parse(text)
+        if not parsed and director.current and links._NET_PRICE.fullmatch(text.strip()):
+            parsed = {"numbers": [director.current], "question": text.strip(), "text": text}
         if not parsed and director.current and re.fullmatch(
                 r"(?:主播|请问|现在|这款|这件|这个|这台|这个箱子|箱子|商品|的|卖|这条链接|[，, ])*"
                 r"(?:多少钱|什么价|啥价|卖多少|价格|怎么卖|报价|几块钱|多少元)(?:啊|呢|呀|吗|[?？。！! ])*", text):
@@ -216,7 +219,7 @@ def _shop_reply(question, link):
         text = re.sub(r"^(?:这个|这款|这台|它|他|的|那个|那个商品)[，, ]*", "", question)
         text = "这款" + text
         rule = interaction.resolve(question, ctx, cfg)
-        if rule.get("reason") != "preset":
+        if rule.get("reason") not in ("preset", "rule_disabled") and not rule.get("custom_rule"):
             rule = interaction.resolve(text, ctx, cfg)
     if rule["action"] == "silent" or rule.get("reason") in ("general", "simple"):
         return ""
@@ -301,7 +304,8 @@ def answer_comment(payload, *, current=None):
     result = _resolve(text, ctx, cfg)
     action = result.get("action")
     if action == "silent":
-        store.inbox_mark(rid, "silent", result.get("reason", ""))
+        store.inbox_mark(rid, "silent", result.get("reason", ""), sku=result.get("rule_sku"),
+                         field=result.get("rule_key"))
         return {"state": "silent", "reason": result.get("reason"), "event_id": event_id}
     bcfg = cfg.get("break_in") or {}
     # 在请求模型前预留插播位置。慢请求、队列满、异常退出都要释放。
@@ -321,7 +325,8 @@ def answer_comment(payload, *, current=None):
         result, provider, model_ms, model_ctx = _build_reply(
             text, ctx, cfg, result, source, rid=rid, session=session, canceled=canceled)
         action = result["action"]
-        store.inbox_provider(rid, provider, model_ms)
+        store.inbox_provider(rid, provider, model_ms, result.get("rule_key"),
+                             result.get("rule_sku") or result.get("subject_sku") or card["sku"])
         if canceled():
             return discard("source_changed")
         # 规则只受引用事实的日期限制。模型看过整份上下文，不能在其任何依据过期后播出。
@@ -589,6 +594,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(403, {"error": str(e)})
         except BufferError as e:
             self._send(429, {"error": str(e)})
+        except reply_rules.RuleError as e:
+            self._send(400, {"error": str(e), "issues": e.issues})
         except ValueError as e:
             self._send(400, {"error": str(e)})
         except EngineError as e:
@@ -759,12 +766,23 @@ def _state():
 
 def _catalog():
     with store.read_snapshot():
+        bound = {}
+        for link in links.read().get("links", []):
+            bound.setdefault(link["sku"], []).append(link["number"])
         imported = {row["key"].split(":", 1)[1] for row in store.q(
             "SELECT key FROM meta WHERE key GLOB 'script_import:*'")}
-        products = [{**p, "facts": store.facts(p["sku"]), "script_review": store.script_review(p["sku"]),
-                     "has_import": p["sku"] in imported} for p in store.products()]
+        products = []
+        today = store.today()
+        for p in store.products():
+            sku = p["sku"]
+            active, expired = [], []
+            for fact in store.facts(sku, include_expired=True):
+                (expired if fact["valid_to"] and fact["valid_to"] < today else active).append(fact)
+            products.append({**p, "facts": active, "expired_facts": expired,
+                             "script_review": store.script_review(sku), "has_import": sku in imported})
         return 200, {"version": store.catalog_version(), "products": products,
-                     "scripts": store.scripts(), "today": store.today(),
+                     "trash": store.deleted_products(), "product_links": bound,
+                     "scripts": store.scripts(), "today": today, "supports_permanent": True,
                      "import_model": script_import.model_info(store.config()["llm"])}
 
 
@@ -783,6 +801,80 @@ def _set_fact(payload):
     return 200, {"catalog_version": ver}
 
 
+def _operator_text(payload, limit):
+    text = payload.get("text")
+    if not isinstance(text, str) or not 1 <= len(text.strip()) <= limit or "\x00" in text:
+        raise ValueError(f"请输入 1 到 {limit} 字的播报内容")
+    return text.strip()
+
+
+def _say(payload):
+    text = _operator_text(payload, 300)
+    timing = payload.get("timing")
+    if timing not in ("now", "after"):
+        raise ValueError("请选择立即插播或接着播")
+    keys = ("card_epoch", "catalog_version", "session_epoch", "run_epoch")
+    if (any(type(payload.get(k)) is not int for k in keys) or payload.get("room_id") != ROOM
+            or not isinstance(payload.get("sku"), str) or not payload["sku"]):
+        raise ValueError("请刷新总控，核对当前商品和舞台")
+    context = {k: payload[k] for k in (*keys, "room_id", "sku")}
+    return STATE.playout.enqueue_direct(text, context, immediate=timing == "now", max_pending=MAX_QUEUE)
+
+
+def _edit_script_line(payload):
+    """只替换当前商品的一个段落。核对、保存、游标换算之间不能并发切品。"""
+    text = _operator_text(payload, 600)
+    sku, index, version = (payload.get(k) for k in ("sku", "index", "expected_version"))
+    if (not isinstance(sku, str) or not sku or type(index) is not int or type(version) is not int
+            or type(payload.get("card_epoch")) is not int or len(text.splitlines()) != 1):
+        raise ValueError("请选择原稿中的一段，分段调整请使用完整讲稿编辑器")
+    director, player = _director(), STATE.playout
+    with (director.transition if director else nullcontext()), player._submit_lock, store.LOCK:
+        card = store.room_card(ROOM)
+        if (sku != card.get("sku") or payload["card_epoch"] != card["card_epoch"]
+                or store.switch_active(ROOM) or player.spotlight):
+            raise ValueError("当前商品已变化或正在切换，请重新载入")
+        if director and (director.activating or (director.armed and
+                (director.phase != "idle" or not director.ready(card)))):
+            raise ValueError("请等自动切卡核对完成、恢复主商品后再改稿")
+        if version != store.catalog_version():
+            raise ValueError("讲稿或商品资料已有更新，请先重新载入")
+        lines = [s["text"] for s in store.scripts() if s["sku"] == sku]
+        if not 0 <= index < len(lines) or text == lines[index]:
+            raise ValueError("请选中一段并修改内容后保存")
+        review = store.script_review(sku) or {}
+        until = review["until"] if review.get("valid") else ""
+        permanent = review.get("permanent") is True
+        if ((not review.get("valid") and player.mode == "live") or payload.get("approved_until", "") != until
+                or payload.get("approved_permanent", False) is not permanent):
+            raise ValueError("请核对本段内容、报价和正式稿有效期")
+        cfg = links.read()
+        if cfg["revision"]:
+            if (cfg["catalog_version"] != version or (director and director.cfg != cfg)
+                    or links.references([text]) != links.references([lines[index]])):
+                raise ValueError("商品绑定已变化或涉及链接变更，请在完整编辑器修改并重新核对商品卡")
+            links.validate(cfg, links.catalog(), complete=False)
+            if director and (issue := director.script_warning(sku)):
+                raise ValueError(issue)
+        lines[index] = text
+
+        def save(conn):
+            store.set_scripts([{"sku": sku, "text": line} for line in lines], sku_only=sku,
+                              approved_until=until, permanent=permanent, expected_version=version, _conn=conn)
+            if cfg["revision"]:
+                # 只延续本次重新核对过的原绑定，不变更映射、报价或自动切卡授权。
+                cfg.update(catalog_version=version + 1, revision=cfg["revision"] + 1)
+                script_import._write_meta(conn, "showcase", cfg)
+
+        store.tx(save)
+        if director:
+            director.cfg = cfg
+            director.items = links.catalog()
+        player.reload_scripts(edited_line=index)
+        player._wake.set()
+        return 200, {"ok": True, "version": version + 1, "text": text, "index": index}
+
+
 def _set_scripts(payload):
     sku = str(payload.get("sku") or "").strip()
     texts = [str(t).strip() for t in (payload.get("texts") or []) if str(t).strip()]
@@ -793,12 +885,56 @@ def _set_scripts(payload):
     if not any(p["sku"] == sku for p in store.products()):
         raise ValueError("未知 sku")
     until = str(payload.get("approved_until") or "").strip()
-    n = store.set_scripts([{"sku": sku, "text": t} for t in texts], sku_only=sku,
-                          approved_until=until, expected_version=payload.get("expected_version"))
+    permanent = payload.get("approved_permanent", False)
+    version = payload.get("expected_version")
+    director = _director()
+    with (director.transition if director else nullcontext()), store.LOCK:
+        previous = store.script_review(sku) or {}
+        # 仅改变已核对原稿的期限时，沿用同版本的链接、报价及短讲。过期绑定不在这里恢复。
+        period_only = (previous.get("valid") and (permanent or until)
+                       and bool(previous.get("permanent")) != bool(permanent)
+                       and texts == [s["text"] for s in store.scripts() if s["sku"] == sku])
+        cfg = links.read() if period_only else None
+        keep = bool(cfg and cfg["revision"] and cfg["catalog_version"] == version and
+                    (not director or (director.cfg == cfg and not director.armed and not director.activating)))
+
+        def save(conn):
+            n = store.set_scripts([{"sku": sku, "text": t} for t in texts], sku_only=sku,
+                                  approved_until=until, permanent=permanent, expected_version=version, _conn=conn)
+            if keep:
+                cfg.update(catalog_version=version + 1, revision=cfg["revision"] + 1)
+                script_import._write_meta(conn, "showcase", cfg)
+            return n
+
+        n = store.tx(save)
+        if keep and director:
+            director.cfg = cfg
+            director.items = links.catalog()
     if STATE:
         STATE.playout.reload_scripts()
     return 200, {"ok": True, "count": n, "scripts": store.scripts(), "review": store.script_review(sku),
                  "version": store.catalog_version()}
+
+
+def _recycle_product(payload, *, restore=False):
+    sku = payload.get("sku")
+    if not isinstance(sku, str) or not re.fullmatch(r"[A-Z0-9_-]{1,24}", sku):
+        raise ValueError("请选择有效商品")
+    if payload.get("confirmed") is not True:
+        raise ValueError("请先确认商品操作")
+    director, player = _director(), STATE.playout
+    with (director.transition if director else nullcontext()), player._submit_lock, store.LOCK:
+        if director and (director.armed or director.activating):
+            return _reject("已启用自动切卡，请先转人工再管理回收站", 409)
+        if director and director.cfg != links.read():
+            return _reject("商品绑定已变化，请刷新后重试", 409)
+        result = store.recycle_product(sku, payload.get("expected_version"), restore=restore)
+        if director:
+            director.cfg = links.read()
+            director.items = links.catalog()
+        player.reload_scripts()
+        player._wake.set()
+        return 200, result
 
 
 def _add_product(payload):
@@ -1289,6 +1425,7 @@ def _public_config():
     cfg.pop("screen", None)
     cfg["voices"] = [{"voice_id": vid, "label": label} for vid, label in VOICES]
     cfg["avatars"] = avatars.list_avatars(cfg.get("avatar_id") or avatars.current_select())
+    cfg["avatar_limits"] = avatars.generation_limits(ENGINE_BASE)
     return cfg
 
 
@@ -1297,34 +1434,7 @@ def _config_get():
 
 
 def _apply_model(part, payload):
-    current = store.config().get(part) or {}
-    patch = {}
-    for field in ("enabled", "base_url", "model", "mode", "temperature", "system_prompt",
-                  "voice", "format"):
-        if field in payload:
-            patch[field] = payload[field]
-    key = str(payload.get("api_key") or "").strip()
-    if payload.get("clear_api_key"):
-        patch["api_key"] = ""
-    elif key and key != "***":
-        patch["api_key"] = key
-    candidate = {**current, **patch}
-    if candidate.get("enabled"):
-        if not str(candidate.get("base_url") or "").startswith(("http://", "https://")):
-            raise ValueError(f"{part} Base URL 必须以 http:// 或 https:// 开头")
-        if not str(candidate.get("model") or "").strip():
-            raise ValueError(f"{part} 模型名不能为空")
-    if part == "llm" and candidate.get("mode") not in ("assist", "auto", "primary"):
-        candidate["mode"] = "assist"
-    if part == "llm":
-        try:
-            candidate["temperature"] = max(0.0, min(1.0, float(candidate.get("temperature") or 0.4)))
-        except (TypeError, ValueError):
-            raise ValueError("temperature 必须是 0–1 的数字")
-    if part == "tts" and candidate.get("enabled") and not str(candidate.get("voice") or "").strip():
-        raise ValueError("TTS 音色不能为空（如 alloy / zh-CN-XiaoxiaoNeural）")
-    store.config_update({part: candidate})
-    return candidate
+    return model_settings.save(part, payload)
 
 
 def _break_in_save(payload):
@@ -1422,13 +1532,7 @@ def _avatar_select(payload):
 def _avatar_tasks():
     if getattr(getattr(STATE, "desktop", None), "mode", None) in ("audio", "external"):
         return 200, {"tasks": []}
-    raw = avatars.list_tasks(ENGINE_BASE)
-    tasks = []
-    if isinstance(raw, dict):
-        tasks = raw.get("tasks") or (raw.get("data") or {}).get("tasks") or []
-    elif isinstance(raw, list):
-        tasks = raw
-    return 200, {"tasks": tasks}
+    return 200, {"tasks": avatars.list_tasks(ENGINE_BASE)}
 
 
 def _avatar_generate(raw, content_type):
@@ -1511,13 +1615,16 @@ ROUTES_GET = {
 ROUTES_POST = {
     "/v1/catalog/facts": _set_fact, "/v1/qa/preview": _preview, "/v1/qa/trial": _trial,
     "/v1/events/comments": _comments, "/v1/danmaku": _danmaku_action,
-    "/v1/interaction": _interaction_save, "/v1/showcase": _shop_post,
+    "/v1/qa/rules": reply_rules.manage, "/v1/interaction": _interaction_save, "/v1/showcase": _shop_post,
     "/v1/catalog/rooms/set-card": _set_card,
     "/v1/stage/ticket": _stage_ticket, "/v1/stage/offer": _stage_offer,
     "/v1/stage/session": _stage_session, "/v1/stage/heartbeat": _stage_heartbeat,
     "/v1/stage/actions": _stage_actions, "/v1/stage/release": _stage_release_operator, "/v1/playout/actions": _playout,
     "/v1/catalog/switches": _switch_create,
     "/v1/catalog/scripts": _set_scripts, "/v1/catalog/products": _add_product,
+    "/v1/catalog/products/delete": _recycle_product,
+    "/v1/catalog/products/restore": lambda data: _recycle_product(data, restore=True),
+    "/v1/catalog/scripts/line": _edit_script_line, "/v1/playout/say": _say,
     "/v1/catalog/import/prepare": script_import.start, "/v1/catalog/import/status": script_import.poll,
     "/v1/catalog/import/save": _save_import, "/v1/catalog/import/original": script_import.original,
     "/v1/avatars/select": _avatar_select, "/v1/engine/restart": _engine_restart,
@@ -1558,6 +1665,12 @@ def _run_controller(httpd):
                           voice=store.config().get("voice_id") or VOICE, mode=MODE, card_mode=CARD_MODE)
     tag = getattr(STATE.desktop, "frame_tag", None)
     STATE.scene = scenery.Background(getattr(httpd, "notify_video", None), tag=tag if isinstance(tag, str) else None)
+    if isinstance(tag, str) and tag:
+        # 每次都取当前进程，重启时不继承上一台引擎残留的声卡故障。
+        def audio_stalled():
+            child = getattr(STATE.desktop, "process", None)
+            return STATE.scene.audio_stalled(getattr(child, "pid", None))
+        STATE.playout.audio_stalled = audio_stalled
     bridge = shop_bridge.Bridge(collector.FEED, getattr(httpd, "notify_shop", None))
     STATE.shop = showcase.Director(STATE.playout, collector.FEED, STATE.scene, bridge, _shop_reply)
     if os.environ.get("DIGILIVE_START_PAUSED") == "1":

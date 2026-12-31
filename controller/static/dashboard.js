@@ -52,6 +52,7 @@ const Studio = (() => {
     const preparing = p.preparing_answers > 0;
     const answering = ['answer','handoff'].includes(current?.kind);
     const onBreak = !!p.resume_after_answer;
+    const shelfIssue = s.card.shelf_warning || '';
     let title, note, alert = '';
     if (stopped) {
       title = '已急停';
@@ -62,6 +63,10 @@ const Studio = (() => {
       const cause = {engine_lost:'引擎连接中断',no_start:'未检测到开口',no_end:'播报结束超时',engine_submit_failed:'语音提交失败',
         controller_restart:'上次退出时有播报尚未确认结束',card_stop_failed:'切品前未能确认旧播报已停止'};
       alert = (cause[reason] || reason || '播报异常') + '，已停止排播。核对引擎和输出后，在直播总控解除保持。';
+      if (reason === 'audio_stalled') {
+        title = '声卡输出中断';
+        alert = '连续 3 秒无法写入声卡，已停止排播并保留讲稿进度。请检查 Windows 声音输出设备，连接恢复后点击「解除保持」，再点「开启循环讲解」。';
+      }
     } else if (p.paused) {
       title = '排播已暂停';
       note = '暂停期间不会派发下一句。试听声音也会暂停排播，完成后点击继续排播。';
@@ -78,7 +83,7 @@ const Studio = (() => {
       title = st.sessionid == null ? '等待画面输出' : '舞台连接异常';
       note = '请在「输出与系统」检查舞台和心跳。虚拟摄像头接通后会自动登记。';
     } else if (speaking) {
-      title = answering ? '正在回答弹幕' : current ? '正在讲解' : '引擎正在发声';
+      title = current?.kind === 'direct' ? '正在临时播报' : answering ? '正在回答弹幕' : current ? '正在讲解' : '引擎正在发声';
       note = current?.text || '当前语音由引擎播出，暂无对应话术。';
     } else if (pending) {
       title = '等待商品核对';
@@ -86,12 +91,20 @@ const Studio = (() => {
     } else if (!hasCard) {
       title = '等待选择商品';
       note = '请先到「商品切换」选择当前商品，确认商品卡后开始讲解。';
-    } else if (!current && s.card.script_ready === false) {
+    } else if (!current && s.card.needs_review) {
       title = '讲稿等待核对';
-      note = '在「商品与脚本」核对讲稿与有效期后可开启循环，已核准的问答仍可播出。';
+      note = '请点击上方「核对正式稿」，核对正文、勾选确认并填写有效期。'+
+        (shelfIssue?'返回后还需保存点播配置。':'')+(p.loop?'通过后可能自动续讲。':'');
+    } else if (!current && shelfIssue && !preparing && !s.queue.some(q=>['answer','handoff'].includes(q.kind))) {
+      title = '等待核对货架';
+      note = shelfIssue + '。请到「商品切换 → 链接与报价」核对并保存。' +
+        (p.loop ? '核对通过后将自动续讲。' : '');
     } else if (current) {
-      title = answering ? '回答待播' : '讲解待播';
+      title = current.kind === 'direct' ? '临时播报待播' : answering ? '回答待播' : '讲解待播';
       note = current.text;
+    } else if (s.queue.some(q => q.kind === 'direct')) {
+      title = '临时播报排队中';
+      note = '正在等待数字人接收临时播报。';
     } else if (preparing || onBreak) {
       title = '正在准备回答';
       note = onBreak ? '弹幕回答结束后将恢复循环讲解。' : '正在处理观众问题。';
@@ -104,10 +117,11 @@ const Studio = (() => {
     }
     if (!alert && pending) alert = '切品尚未完成，请到「商品切换」核对商品卡。';
     return {title, note: note || alert, alert, valid, virtual, speaking, stopped, held, paused,
-      onBreak, hasCard, pending, canStart:valid && hasCard && s.card.script_ready !== false && !pending && h.engine_reachable === true};
+      onBreak, hasCard, pending, shelfIssue, canStart:valid && hasCard && !shelfIssue &&
+        s.card.script_ready !== false && !pending && h.engine_reachable === true};
   }
 
-  const types = {script:'商品讲解',script_batch:'循环讲解',spot:'商品点播',answer:'弹幕回答',handoff:'转人工'};
+  const types = {script:'商品讲解',script_batch:'循环讲解',spot:'商品点播',answer:'弹幕回答',handoff:'转人工',direct:'临时播报'};
   const states = {requested:'点播排队',merged:'同链接已合并',answered:'已生成回答',asked:'待追问',handoff:'转人工',silent:'未回应',expired:'已过期',rejected:'未入队',
     queued:'等待中',dispatching:'准备中',playing:'播报中',played:'已播完',unknown:'未确认',canceled:'已取消',failed:'失败',received:'已接收'};
   const sources = {manual:'手动',wxlive:'视频号',official:'平台',oba:'平台'};
@@ -122,9 +136,10 @@ const Studio = (() => {
     estop:'已急停', safe_hold:'安全保持中', operator_clear:'已清空待播', controller_restart:'控制器已重启',
     session_closed:'工作台已退出', run_changed:'排播状态已变化', source_changed:'已停止接收或场次、商品、设置已变更', reply_expired:'问题等候超过 30 秒，已跳过',
     private:'已过滤联系方式', general_disabled:'未开启模型', simple:'简单互动', general:'普通问答',
+    rule_disabled:'该商品已关闭这条规则', airline_partial:'登机与托运', airline_missing:'缺少登机所需电池资料',
     preset:'命中预设', grounded_summary:'按商品资料简述',
     source_time_too_old:'收到时已经过期', queue_full:'队列已满', engine_unreachable:'引擎连接失败',
-    no_start:'未检测到开口', no_end:'播出结束超时', engine_busy:'等待引擎超时',
+    no_start:'未检测到开口', no_end:'播出结束超时', engine_busy:'等待引擎超时', audio_stalled:'声卡输出中断',
     no_field:'需进一步核实', component_missing:'缺少部件资料', grounded:'已匹配商品资料',
     guide_price:'引导查看价格', guide_stock:'引导查看库存或发货信息', need_model:'需要确认型号',
     model_unverified:'回复与已核准资料不符', script_unapproved:'讲稿未核对或已过期',
@@ -147,7 +162,7 @@ const Studio = (() => {
       ['canceled','failed','unknown'].includes(item.playback_state) ? '原定文案' :
       notice ? '待播提示' : '回答文案';
     return '<small class="reply-text' + (notice ? ' notice' : '') + '"><b>' + label + '</b>' +
-      esc(item.reply_text) + '</small>';
+      esc(item.reply_text) + '</small>' + (typeof Replies!=='undefined'?Replies.shortcut(item):'');
   }
   function outcome(item) {
     const notice = item.state === 'handoff' || item.state === 'asked';
@@ -217,7 +232,7 @@ const Studio = (() => {
     $('hold-banner').hidden = !v.alert;
     $('hold-banner').textContent = v.alert;
     $('p-playout').textContent = v.title;
-    $('p-playout').className = v.stopped || v.held ? 'danger-text' : '';
+    $('p-playout').className = v.stopped || v.held || v.title==='等待核对货架' || v.title==='讲稿等待核对' ? 'danger-text' : '';
     $('levels').classList.toggle('active',v.speaking);
     $('levels').title = h.engine_speaking == null ? '发声状态未知' : v.speaking ? '引擎正在发声' : '引擎静音';
     if ($('script-line').textContent !== v.note) {
@@ -231,7 +246,9 @@ const Studio = (() => {
     const shown=lastVoice.source==='windows'?'Windows 备用音色':lastVoice.source==='external'?lastVoice.voice:label;
     update('voice-line',icon('mic') + esc(shown)+(p.voice_locked?' · 已锁定':''));
     $('voice-line').title=lastVoice.source ? '上次提交 '+lastVoice.voice : '尚未播报，点击查看音色设置';
-    $('loop-state').textContent = v.onBreak ? '答完续播' : p.loop ? '循环已开启' : '循环已关闭';
+    $('loop-state').textContent = card.needs_review && (p.loop || v.onBreak) ? '循环等待核稿' :
+      v.shelfIssue && (p.loop || v.onBreak) ? '循环等待核价' :
+      v.onBreak ? '插播后续讲' : p.loop ? '循环已开启' : '循环已关闭';
     const avatar = $('current-avatar'), id = s.config.avatar_id;
     if (id !== avatar.dataset.aid) {
       avatar.hidden = true;
@@ -244,6 +261,7 @@ const Studio = (() => {
     $('btn-pause').classList.toggle('primary', !!(p.loop || v.onBreak || p.current));
     $('btn-loop-on').hidden = p.loop || v.onBreak || v.paused;
     $('btn-loop-on').disabled = !v.canStart;
+    $('btn-loop-on').title = v.shelfIssue || '';
     $('btn-loop-off').hidden = !p.loop && !v.onBreak;
     $('btn-skip').disabled = !p.current || v.stopped || v.held;
     $('stage-tools').hidden = v.virtual || localAudio;

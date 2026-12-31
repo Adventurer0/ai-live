@@ -18,6 +18,48 @@ const QUICK = [
 let authed = false;
 let latest = null;
 let catalog = null;
+let jumpToScript = '';
+// 只记录操作员这一次主动提交的去向。后台轮询不改变页面或输入焦点。
+let correction = null;
+function clearFieldIssue(){
+  if($('field-error') && $('toast')?.classList.contains('failure') &&
+     $('toast').textContent.endsWith($('field-error').textContent)) $('toast').hidden=true;
+  document.querySelectorAll('.needs-input').forEach(node=>{
+    node.classList.remove('needs-input');
+    node.removeAttribute('aria-invalid');
+    node.removeAttribute('aria-errormessage');
+  });
+  $('field-error')?.remove();
+}
+function pointAt(field, message='', context=field){
+  clearFieldIssue();
+  if(!field)return;
+  if(message){
+    const hint=document.createElement('small');
+    hint.id='field-error';hint.className='field-error';hint.setAttribute('role','alert');
+    hint.textContent=message;
+    const owner=field.closest('.review-date-row,label,.sh-line')||field;
+    owner.after(hint);
+    field.classList.add('needs-input');
+    field.setAttribute('aria-invalid','true');
+    field.setAttribute('aria-errormessage',hint.id);
+  }
+  requestAnimationFrame(()=>{
+    if(field.isConnected && field.getClientRects().length){
+      field.focus({preventScroll:true});
+      context.scrollIntoView({block:'center',inline:'nearest'});
+    }
+  });
+}
+document.addEventListener('input',e=>{
+  if(e.target.classList.contains('needs-input'))clearFieldIssue();
+});
+function openCorrection(kind,sku,fromShop=true){
+  correction={kind,sku,fromShop,pending:true};
+  if(kind==='script')jumpToScript=sku;
+  const hash=kind==='script'?'#sec-studio':'#sec-catalog';
+  if(location.hash===hash)navigate();else location.hash=hash;
+}
 let stageUrl = '';
 let dmInit = false;
 
@@ -32,6 +74,9 @@ function badge(text, cls) {
 }
 function showLogin(msg) {
   authed = false;
+  correction=null;jumpToScript='';
+  Replies.reset();
+  AvatarJobs.reset();
   clearTimeout(timer);
   document.body.classList.add('locked');
   $('help-modal').hidden = true;
@@ -52,15 +97,7 @@ async function api(path, body, method) {
   const r = await fetch(path, opts);
   const data = await r.json().catch(() => ({}));
   if (r.status === 401) { const msg = authed ? '登录已失效，请重新输入口令。' : ''; showLogin(msg); throw new Error(msg || '未登录'); }
-  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
-  return data;
-}
-
-async function upload(path, formData) {
-  const r = await fetch(path, { method: 'POST', body: formData, credentials: 'same-origin', cache: 'no-store' });
-  const data = await r.json().catch(() => ({}));
-  if (r.status === 401) { const msg = authed ? '登录已失效，请重新输入口令。' : ''; showLogin(msg); throw new Error(msg || '未登录'); }
-  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(data.error || `HTTP ${r.status}`),{issues:data.issues});
   return data;
 }
 
@@ -120,6 +157,13 @@ function navigate() {
   const links = [...document.querySelectorAll('nav a')];
   const link = links.find(a => a.hash === target) || links[0];
   page = link.hash.slice(1);
+  clearFieldIssue();
+  if(correction && page!==(correction.kind==='script'?'sec-studio':'sec-catalog')){
+    correction=null;jumpToScript='';
+    $('price-guide').hidden=true;
+    $('review-back').hidden=true;
+    if(catalog)updateReview();
+  }
   links.forEach(a => {
     if (a === link) a.setAttribute('aria-current','page');
     else a.removeAttribute('aria-current');
@@ -138,9 +182,23 @@ function navigate() {
 
 function draw(sample) {
   const {state:s, health:h, caps, dm, inbox} = sample;
+  // 与排播门禁一致。其他商品的冲突仅在货架提示，不阻止当前商品。
+  s.card.shelf_warning = sample.shop?.script_warnings?.[s.card.sku] || '';
+  // 演练允许使用普通稿，但已绑定的点播商品仍须核对正式稿。
+  const currentProduct=s.card.shelf_warning && catalog?.version===s.stats.catalog_version &&
+    catalog?.products?.find(p=>p.sku===s.card.sku);
+  s.card.needs_review=!!s.card.sku && (s.card.script_ready===false ||
+    (currentProduct?.status==='active' && !currentProduct.script_review?.valid));
   latest = s;
+  const expiry=$('fact-expiry-alert'), notice=s.card.script_fact_notice;
+  expiry.hidden=!notice;
+  if(notice){
+    expiry.textContent='「'+(s.card.name||s.card.sku)+'」'+notice+'。长期有效的讲稿仍按原文循环，请核对稿内的相关说法。 查看商品资料 ›';
+    expiry.onclick=()=>openCorrection('facts',s.card.sku,false);
+  }
   Studio.render(s,h,inbox,dm,sample.desktop);
   DigiDesktop.draw(sample);
+  LiveTools.draw(sample);
   Showcase.draw(sample);
   if (page === 'sec-models') drawVoice(s.playout);
   if (page === 'sec-system') {
@@ -154,7 +212,7 @@ function draw(sample) {
     if (!$('break-in-enabled').dataset.edited) {
       $('break-in-enabled').checked = !!s.config.break_in.enabled;
       $('break-in-soft').checked = s.config.break_in.soft !== false;
-      $('break-in-ready').checked = s.config.break_in.wait_ready !== false;
+      $('break-in-ready').checked = s.config.break_in.wait_ready === true;
       $('break-in-ready').disabled = $('break-in-soft').checked;
     }
   } else if (page === 'sec-danmaku') renderDanmaku(dm);
@@ -181,22 +239,19 @@ function resource(key, fn, force=false) {
 function loadDetails(force=true) {
   if (!authed || !latest) return;
   if (page === 'sec-switch' && (force || $('sh').hidden)) Showcase.load();
+  if (page === 'sec-replies') Replies.load();
   if (page === 'sec-audit') resource('audit',async () => renderAudit(await api('/v1/audit')),force);
   if (page === 'sec-queue') resource('history',async () => renderUtterances(await api('/v1/utterances')),force);
-  if (page === 'sec-avatar') {
-    if (force || Date.now() - lastTasks > 8000) {
-      lastTasks = Date.now();
-      resource('avatarTasks',loadAvatarTasks,force);
-    }
-  }
+  if (page === 'sec-avatar') AvatarJobs.poll(force);
   if ((page === 'sec-models' || page === 'sec-avatar') && force) {
     resource('models',async () => {
       const c = await api('/v1/config');
-      if (page === 'sec-avatar') renderAvatarGrid(c.avatars,c.avatar_id);
+      if (page === 'sec-avatar') {renderAvatarGrid(c.avatars,c.avatar_id);AvatarJobs.models(c.avatar_limits)}
       if (page === 'sec-models') renderModels({config:c});
     },true);
   }
-  if (['sec-switch','sec-catalog','sec-studio'].includes(page) &&
+  if ((['sec-switch','sec-catalog','sec-studio'].includes(page) ||
+       (page==='sec-live' && latest.card.shelf_warning)) &&
       (force || !catalog || catalog.version !== latest.stats.catalog_version)) {
     resource('catalog',async () => {
       const next = await api('/v1/catalog');
@@ -208,7 +263,6 @@ function loadDetails(force=true) {
     },force);
   }
 }
-let lastTasks = 0;
 
 async function refresh() {
   if (!authed) return;
@@ -334,6 +388,7 @@ function renderSwitches(s, caps) {
 function renderCatalog(cat, s) {
   $('catalog-version').textContent = cat.version;
   const skuSel = $('fact-sku');
+  const oldSku = skuSel.value;
   const skus = cat.products.map((p) => p.sku);
   const sig = JSON.stringify(cat.products.map(p => [p.sku,p.name]));
   if (skuSel.dataset.sig !== sig) {
@@ -349,7 +404,34 @@ function renderCatalog(cat, s) {
   if (!p.options.length) {
     p.innerHTML = FIELDS.map(([v, label]) => `<option value="${v}">${label}（${v}）</option>`).join('');
   }
-  DigiDrafts.restore('fact',skuSel.value);
+  if (oldSku && oldSku !== skuSel.value) skuSel.onchange();
+  else DigiDrafts.restore('fact',skuSel.value);
+  if(page==='sec-catalog' && correction?.kind==='facts' && correction.pending){
+    correction.pending=false;
+    if(skus.includes(correction.sku)){
+      skuSel.value=correction.sku;skuSel.onchange();
+      pointAt(skuSel);
+    }
+  }
+  if(page==='sec-catalog' && correction?.kind==='price' && correction.pending){
+    correction.pending=false;
+    const product=cat.products.find(p=>p.sku===correction.sku);
+    if(product){
+      skuSel.value=product.sku;
+      skuSel.onchange();
+      const existing=DigiDrafts.get('fact',product.sku);
+      $('price-guide').hidden=false;
+      $('price-guide-title').textContent='「'+product.name+'」缺少可用于口播的有效报价';
+      $('price-guide-note').textContent=existing?'已保留这款商品的资料草稿。请先处理草稿，再核对价格、出处和有效期。':
+        '请填写价格、出处原文和失效日期，勾选「可被口播」。每个套餐写一个金额，保存后重新核对正式稿。';
+      if(!existing){
+        const price=currentFacts().find(f=>f.field==='price');
+        $('fact-field').value='price';
+        if(price)fillFact(price);
+      }
+      pointAt($(existing?'fact-field':'fact-value'),'', $('price-guide'));
+    }else feedback('该商品已不在列表中，请返回商品切换重新选择。',true);
+  }
   const products = cat.products.map((x) => `${x.sku} ${x.name}`).join('；');
   $('system-table').dataset.products = products;
 }
@@ -357,7 +439,8 @@ function renderCatalog(cat, s) {
 function currentFacts() {
   if (!catalog) return [];
   const sku = $('fact-sku').value;
-  return (catalog.products.find((p) => p.sku === sku) || {}).facts || [];
+  const product=catalog.products.find(p=>p.sku===sku);
+  return [...(product?.expired_facts||[]), ...(product?.facts||[])];
 }
 
 function renderFacts() {
@@ -366,7 +449,8 @@ function renderFacts() {
     <td>${esc(FIELDS.find((x) => x[0] === f.field)?.[1] || f.field)}<br><span class="hint">${esc(f.field)}</span></td>
     <td>${esc(f.value)}</td><td>${esc(f.unit || '—')}</td><td>${esc(f.condition || '—')}</td>
     <td>${esc(f.source_quote || '—')}</td>
-    <td>${badge(f.is_test ? '测试' : '已核验', f.is_test ? 'warn' : 'ok')}</td>
+    <td>${f.valid_to && f.valid_to<catalog.today ? badge('已过期','warn') :
+      badge(f.is_test ? '测试' : '已核验', f.is_test ? 'warn' : 'ok')}</td>
     <td>${esc(f.valid_from || '—')} ~ ${esc(f.valid_to || '—')}</td>
     <td><button data-fact="${esc(f.field)}">编辑</button></td></tr>`).join('')
     : '<tr><td colspan="8">该 SKU 还没有已发布资料</td></tr>';
@@ -393,10 +477,28 @@ function renderInbox(data) {
 function renderStudio(cat) {
   ScriptImporter.sync(cat);
   const products = cat.products || [];
+  const canDelete = Array.isArray(cat.trash);
+  $('trash-toggle').hidden = !canDelete;
+  $('trash-upgrade').hidden = canDelete;
+  $('trash-toggle').textContent = '回收站 (' + (cat.trash || []).length + ')';
+  $('trash-list').innerHTML = cat.trash?.length ? cat.trash.map(p=>
+    `<div class="trash-row"><div>${esc(p.name)}<small>${esc(p.sku)} · ${esc((p.deleted_at || '').slice(0,16).replace('T',' '))}</small></div>
+    <button data-restore-sku="${esc(p.sku)}" aria-label="恢复 ${esc(p.name)}">恢复</button></div>`
+  ).join('') : '<p class="hint">回收站是空的</p>';
+  if (!DigiDrafts.get('product') && cat.trash?.some(p=>p.sku === $('product-sku').value)) {
+    for (const id of ['product-sku','product-name','product-aliases']) $(id).value = '';
+    $('product-status').value = 'draft';
+  }
   $('products-body').innerHTML = products.length ? products.map((p) => `<tr>
-    <td><b>${esc(p.sku)}</b></td><td>${esc(p.name)}</td><td>${badge(({active:'已启用',test:'演练',draft:'草稿'})[p.status] || '草稿', p.status === 'active' ? 'ok' : 'warn')}</td>
+    <td><b>${esc(p.sku)}</b></td><td>${esc(p.name)}
+      <button type="button" data-reply-sku="${esc(p.sku)}" aria-label="编辑规则回答 ${esc(p.name)}">规则回答 ›</button>
+      ${p.status==='active'?`<button type="button" data-review-sku="${esc(p.sku)}" aria-label="核对正式稿 ${esc(p.name)}"
+        class="${p.script_review?.valid && p.script_review.until!==cat.today?'':'due'}">核对正式稿 ›</button>`:''}</td>
+    <td>${badge(({active:'已启用',test:'演练',draft:'草稿'})[p.status] || '草稿', p.status === 'active' ? 'ok' : 'warn')}</td>
     <td>${esc((p.aliases || []).join(' / ') || '—')}</td><td>${esc((p.facts || []).length)} 条</td>
-    <td><button data-edit-sku="${esc(p.sku)}">编辑</button></td></tr>`).join('')
+    <td><div class="product-actions"><button data-edit-sku="${esc(p.sku)}">编辑</button>
+      ${canDelete ? `<button data-delete-sku="${esc(p.sku)}" aria-label="删除 ${esc(p.name)}">删除</button>` : ''}
+    </div></td></tr>`).join('')
     : '<tr><td colspan="6">暂无商品</td></tr>';
 
   const sel = $('script-sku');
@@ -410,15 +512,83 @@ function renderStudio(cat) {
   }
   if (!sel.value && products.length) sel.value = products[0].sku;
   DigiDrafts.rememberSelection('script',sel);
+  const directed=page==='sec-studio' && correction?.kind==='script' && correction.pending;
+  if (jumpToScript && page === 'sec-studio') {
+    if (products.some(p=>p.sku === jumpToScript)) sel.value = jumpToScript;
+    jumpToScript = '';
+    if(!directed)requestAnimationFrame(()=>sel.scrollIntoView({block:'center'}));
+  }
   DigiDrafts.restore('product');
   const box = $('script-editor');
   if (box.dataset.sku !== sel.value) renderScriptEditor(true);
   else if (!box.dataset.edited) renderScriptEditor(false);
   else DigiDrafts.scriptNote(sel.value);
+  if(directed){
+    correction.pending=false;
+    if(sel.value!==correction.sku){
+      correction=null;
+      feedback('该商品已不在列表中，请返回商品切换重新选择。',true);
+      return;
+    }
+    updateReview();
+    if(!hasScriptText())pointAt(box.querySelector('textarea'),'请先在这里填写至少一段讲稿，再核对正式稿。');
+    else pointAt($($('script-approved').checked?($('script-permanent').checked?'script-permanent':'script-until'):'script-approved'),'', $('script-review'));
+  }
 }
 
 function scriptTexts(sku) {
   return (catalog?.scripts || []).filter((x) => x.sku === sku).map((x) => x.text);
+}
+
+function hasScriptText(){
+  return [...$('script-editor').querySelectorAll('textarea')].some(t=>t.value.trim());
+}
+function inReview(sku){
+  return correction?.kind==='script' && correction.sku===sku && correction.fromShop;
+}
+function updateReview(){
+  const sku=$('script-sku').value, product=catalog?.products.find(p=>p.sku===sku);
+  const panel=$('script-review'),review=product?.script_review;
+  const date=$('script-until'), today=catalog?.today||'';
+  const limit=(product?.facts||[]).filter(f=>f.speakable && !f.is_test && f.valid_to && f.valid_to>=today)
+    .map(f=>f.valid_to).sort()[0]||'';
+  const routed=inReview(sku),changed=!!DigiDrafts.get('script',sku);
+  const expired=review && !review.valid;
+  const needs=changed||!review?.valid||!hasScriptText();
+  panel.hidden=!sku;
+  panel.classList.toggle('needs-review',needs||review?.until===today);
+  $('script-review-title').textContent='正式稿核对 · '+(product?.name||sku||'请选择商品');
+  $('review-back').hidden=!routed;
+  $('script-review-status').textContent=!hasScriptText()?'尚无讲稿，请先填写正文。':
+    changed?'本机草稿有修改，保存时将使用下方编辑的内容。':
+    expired?'上次核对有效至 '+review.until+'，已过期。':
+    !review?'当前版本尚未核对，正式直播和商品点播需要先确认。':
+    review.permanent?'已核对 · 循环讲稿长期有效':'已核对至 '+review.until+(review.until===today?'，今天到期。':'（含当天）');
+  $('script-review-help').textContent=needs||routed?
+    '请核对下方讲稿的商品参数、报价和售后承诺。确认无误后勾选，选择长期有效或指定日期，再保存。':
+    '修改商品资料或讲稿后需要重新核对。';
+  if(latest?.card.sku===sku && latest.playout.loop && !latest.playout.paused)
+    $('script-review-help').textContent+=' 当前循环已开启，核对通过后可能自动续讲。如需静音，请先暂停排播。';
+  const approved=$('script-approved').checked, unlimited=$('script-permanent');
+  $('script-permanent-wrap').hidden=!catalog?.supports_permanent;
+  unlimited.disabled=!approved;
+  const permanent=approved && unlimited.checked && !!catalog?.supports_permanent;
+  $('script-dated').hidden=permanent;
+  date.min=today;date.max=limit;
+  date.disabled=!approved||permanent;
+  const due=Object.entries(review?.fact_dates||{}).filter(([,end])=>end<=today)
+    .map(([key,date])=>(FIELDS.find(v=>v[0]===key)?.[1]||key)+(date<today?'已过期':'今天到期'));
+  $('script-date-range').textContent=permanent?
+    (due.length?due.join('、')+'。':limit?'部分商品资料最早于 '+limit+' 到期。':'')+
+    '资料到期时提醒，循环继续播原文。弹幕报价和商品点播仍核对资料期限。':
+    (today?'最早 '+today+'。':'')+
+    (limit?'按商品资料，最晚 '+limit+'。':'请按实际核对期限填写。');
+  $('script-use-limit').hidden=!limit;
+  $('script-use-limit').disabled=date.disabled;
+  $('script-use-limit').textContent='填入 '+limit;
+  $('btn-script-save').textContent=routed?'保存核对并返回商品切换':
+    approved?'保存正式稿':product?.status==='active'?'保存为未核对稿':'保存当前讲稿';
+  $('script-read').textContent='查看讲稿（'+[...$('script-editor').querySelectorAll('textarea')].filter(t=>t.value.trim()).length+' 段）';
 }
 
 function renderScriptEditor(force) {
@@ -432,11 +602,9 @@ function renderScriptEditor(force) {
   if (!force && box.contains(document.activeElement)) return;
   box.dataset.sig = sig;
   box.dataset.version = String(catalog?.version ?? '');
-  $('script-review-status').textContent = review ? '讲稿版本 ' + review.version +
-    (review.valid ? ' · 已核对至 ' : ' · 已过期于 ') + review.until : '尚未核对正式讲稿 · 可用于演练';
   $('script-approved').checked = !!review?.valid;
-  $('script-until').value = review?.until || '';
-  $('script-review-dates').hidden = !review?.valid;
+  $('script-permanent').checked = !!review?.permanent;
+  $('script-until').value = review?.valid ? review.until : '';
   delete box.dataset.edited;
   box.dataset.sku = sku;
   box.dataset.original = JSON.stringify(texts);
@@ -447,6 +615,7 @@ function renderScriptEditor(force) {
     : '<p class="hint">请先新增商品。</p>';
   if (draft) markScriptDraft();
   DigiDrafts.scriptNote(sku);
+  updateReview();
 }
 
 function renderUtterances(data) {
@@ -484,11 +653,32 @@ function renderSystem(s, h, caps) {
 
 /* ---- 数字人形象 / 声音 / 大模型 ---- */
 const modelDrafts = new Set();
+function updateModelOptions() {
+  const mode=$('llm-thinking').value;
+  const fast=/(?:^|\/)deepseek-v4\.1-flash(?:-\d{4})?$/i.test($('llm-model').value.trim());
+  $('llm-thinking-hint').textContent=mode==='enabled'?'请求接口开启思考，直播回答可能超时。请先保存并测试接口是否支持。':
+    mode==='disabled'?'明确请求关闭思考。接口拒绝此参数时，测试将提示错误。':
+    mode==='auto'&&fast?'当前模型会优先请求关闭思考。接口明确不支持时改用接口默认值。':
+    '当前设置不发送思考参数，由接口决定是否思考。';
+  $('tts-rate-wrap').hidden=$('tts-format').value!=='pcm';
+  for(const group of ['llm','tts']){
+    $(group+'-key').disabled=$(group+'-clear').checked;
+    $(group+'-clear').disabled=!!$(group+'-key').value.trim();
+  }
+}
+function requireSavedModel(group){
+  if(DigiDrafts.get(group) || DigiDrafts.hasPendingSettings(group)){
+    const msg='当前修改尚未保存。请先保存配置，避免测试到上一次的接口。';
+    $(group+'-msg').textContent=msg;
+    throw Error(msg);
+  }
+}
 $('sec-models').addEventListener('input', e => {
   const id = e.target.id;
   if (!id || id === 'voice-preview-text') return;
   const group = id.split('-')[0];
   modelDrafts.add(group);
+  if(group==='llm'||group==='tts')updateModelOptions();
   if (group === 'voice') {
     if (id === 'voice-select') $('voice-custom').value = '';
     drawVoice(latest?.playout);
@@ -509,7 +699,7 @@ function renderAvatarGrid(list, current) {
       <div class="thumb">${a.thumb ? `<img src="${esc(a.thumb)}" alt="${esc(a.id)}" loading="lazy">` : '无缩略图'}</div>
       <div class="name">${esc(a.name)}</div>
       <div class="meta">帧数 ${esc(a.frames)} · ${a.has_coords ? '已训练' : '缺少 coords.pkl'}${a.current ? ' · 当前选中' : ''}</div>
-      <button data-avatar="${esc(a.id)}" class="${a.current ? '' : 'primary'}">${a.current ? '当前形象' : '选择此形象'}</button>
+      <button data-avatar="${esc(a.id)}" ${a.has_coords && a.frames ? '' : 'disabled'} class="${a.current ? '' : 'primary'}">${a.current ? '当前形象' : '选择此形象'}</button>
     </div>`).join('');
 }
 function replyScope() {
@@ -679,6 +869,7 @@ function renderModels(s) {
     setVal('llm-base', llm.base_url || '');
     setVal('llm-model', llm.model || '');
     setVal('llm-temp', llm.temperature ?? 0.4);
+    setVal('llm-thinking',llm.thinking||'auto');
     setVal('llm-prompt', llm.system_prompt || '');
   }
   if (!modelDrafts.has('tts')) {
@@ -687,6 +878,11 @@ function renderModels(s) {
     setVal('tts-model', ttsc.model || '');
     setVal('tts-voice', ttsc.voice || '');
     setVal('tts-format', ttsc.format || 'wav');
+    setVal('tts-rate',ttsc.pcm_rate||24000);
+  }
+  for(const group of ['llm','tts']){
+    $(group+'-clear-wrap').hidden=!c[group].api_key_set;
+    if(!c[group].api_key_set)$(group+'-clear').checked=false;
   }
   $('llm-key').placeholder = llm.api_key_set ? '已保存（留空不修改）' : '输入 API Key（本地服务可留空）';
   $('tts-key').placeholder = ttsc.api_key_set ? '已保存（留空不修改）' : '输入 API Key（本地服务可留空）';
@@ -697,7 +893,7 @@ function renderModels(s) {
   }
   $('voice-guard-tip').textContent = c.tts?.enabled ?
     '当前试听使用外部音色 '+c.tts.voice+'。开启锁定并应用后，讲稿和弹幕均使用此外部音色。' :
-    '点击「应用音色」保存。锁定后讲解和回答沿用试听音色。需要 Windows 备用音色时，请取消锁定并应用。';
+    '点击「应用音色」保存。讲解和回答跟随试听，网络慢时也不会换成 Windows 系统音。';
   $('voice-prepare').dataset.external = c.tts?.enabled ? '1':'0';
   const voices = c.voices || [];
   if (sel.options.length !== voices.length || sel.dataset.build !== voices.map((v) => v.voice_id).join(',')) {
@@ -706,17 +902,8 @@ function renderModels(s) {
   }
   if (!modelDrafts.has('voice') && document.activeElement !== sel) sel.value = c.voice_id || (voices[0] && voices[0].voice_id) || '';
   for (const group of ['voice','llm','tts']) DigiDrafts.restore(group);
+  updateModelOptions();
   drawVoice(latest?.playout);
-}
-async function loadAvatarTasks() {
-  try {
-    const r = await api('/v1/avatars/tasks');
-    const tasks = r.tasks || r.data || (Array.isArray(r) ? r : []);
-    $('avatar-tasks-body').innerHTML = (tasks || []).length ? tasks.map((t) => `<tr>
-      <td>${esc(t.task_id || t.id || '—')}</td><td>${esc(t.avatar_id || '—')}</td><td>${esc(t.model_type || t.model || '—')}</td>
-      <td>${esc(t.progress ?? t.percent ?? '—')}</td><td>${esc(t.status || '—')}</td><td>${esc(t.error_msg || t.message || t.error || '')}</td>
-    </tr>`).join('') : '<tr><td colspan="6" class="hint">暂无生成任务</td></tr>';
-  } catch (e) { $('avatar-tasks-body').innerHTML = '<tr><td colspan="6">暂时无法获取任务，请检查引擎。</td></tr>'; }
 }
 
 async function waitStageReleased(maxMs) {
@@ -963,6 +1150,7 @@ $('btn-dm-test').onclick = () => testComment(false);
 /* ---- catalog ---- */
 $('btn-facts-refresh').onclick = () => loadDetails();
 $('fact-sku').onchange = () => {
+  $('price-guide').hidden=true;
   for (const id of ['fact-value','fact-unit','fact-condition','fact-quote','fact-from','fact-to']) $(id).value = '';
   $('fact-speakable').checked = true;
   $('fact-field').selectedIndex = 0;
@@ -979,6 +1167,11 @@ $('facts-body').addEventListener('click', (ev) => {
     if (!confirm('载入这条资料会丢弃当前商品未提交的资料草稿。继续吗？')) return;
     DigiDrafts.saved('fact',sku);
   }
+  fillFact(f);
+  $('fact-value').focus();
+  feedback('正在编辑 ' + $('fact-sku').value + ' 的商品资料');
+});
+function fillFact(f) {
   $('fact-field').value = f.field;
   $('fact-value').value = f.value || '';
   $('fact-unit').value = f.unit || '';
@@ -987,18 +1180,30 @@ $('facts-body').addEventListener('click', (ev) => {
   $('fact-from').value = f.valid_from || '';
   $('fact-to').value = f.valid_to || '';
   $('fact-speakable').checked = !!f.speakable;
-  $('fact-value').focus();
-  feedback('正在编辑 ' + $('fact-sku').value + ' 的商品资料');
-});
+}
 $('btn-fact').onclick = () => act(async () => {
   const sku = $('fact-sku').value, submitted = DigiDrafts.snapshot('fact',sku);
+  const pricing=correction?.kind==='price' && correction.sku===sku && $('fact-field').value==='price';
+  if(pricing){
+    for(const [field,message] of [['value','请填入套餐名称和价格，例如「单电池款1280元」。'],
+      ['quote','请填写可以回查的价格出处原文。'],['to','请填写有效的失效日期，格式为 YYYY-MM-DD。']]){
+      const input=$('fact-'+field);
+      if(!input.value.trim() || (field==='to' && input.value.trim()<catalog.today)){
+        pointAt(input,message);throw Error(message);
+      }
+    }
+    if(!$('fact-speakable').checked){
+      const msg='点播报价需要可被口播的价格资料，请核对后勾选。';
+      pointAt($('fact-speakable'),msg);throw Error(msg);
+    }
+  }
   const r = await api('/v1/catalog/facts', {
     sku, field: $('fact-field').value, value: $('fact-value').value,
     unit: $('fact-unit').value, condition: $('fact-condition').value,
     source_quote: $('fact-quote').value, valid_from: $('fact-from').value,
     valid_to: $('fact-to').value, speakable: $('fact-speakable').checked,
   });
-  submitted();
+  if(submitted() && pricing && page==='sec-catalog' && $('fact-sku').value===sku)openCorrection('script',sku);
   return r;
 });
 
@@ -1006,16 +1211,26 @@ $('btn-fact').onclick = () => act(async () => {
 function markScriptDraft() {
   $('script-editor').dataset.edited = '1';
   $('script-approved').checked = false;
-  $('script-review-dates').hidden = true;
-  $('script-review-status').textContent = '稿件已修改，正式使用前请重新核对';
+  updateReview();
+  $('script-review-status').textContent = '稿件已修改，正式使用前请重新核对。';
 }
 $('script-editor').oninput = markScriptDraft;
 $('script-approved').onchange = () => {
   $('script-editor').dataset.edited = '1';
-  $('script-review-dates').hidden = !$('script-approved').checked;
+  updateReview();
 };
+$('script-permanent').onchange=()=>{clearFieldIssue();$('script-editor').dataset.edited='1';updateReview()};
 $('script-until').oninput = () => { $('script-editor').dataset.edited = '1'; };
-$('script-sku').onchange = () => renderScriptEditor(true);
+$('script-sku').onchange = () => {clearFieldIssue();renderScriptEditor(true)};
+$('script-use-limit').onclick=()=>{
+  const date=$('script-until');
+  if(!date.max||date.disabled)return;
+  date.value=date.max;
+  date.dispatchEvent(new Event('input',{bubbles:true}));
+  pointAt(date);
+};
+$('script-read').onclick=()=>pointAt($('script-editor').querySelector('textarea'));
+$('script-return').onclick=()=>pointAt($('script-approved'),'', $('script-review'));
 $('btn-script-add').onclick = () => {
   const editor = $('script-editor');
   if (!$('script-sku').value) return feedback('请先选择商品');
@@ -1038,7 +1253,10 @@ $('btn-script-load').onclick = () => {
 };
 $('btn-script-save').onclick = () => act(async () => {
   const texts = [...document.querySelectorAll('#script-editor textarea')].map((t) => t.value.trim()).filter(Boolean);
-  if (!texts.length) return '至少保留一段脚本';
+  if (!texts.length) {
+    pointAt($('script-editor').querySelector('textarea'),'讲稿不能为空，请先填写至少一段正文。');
+    throw Error('请填写至少一段讲稿');
+  }
   const sku = $('script-sku').value;
   const box = $('script-editor');
   if (!sku || sku !== box.dataset.sku) throw new Error('请重新选择商品');
@@ -1046,20 +1264,40 @@ $('btn-script-save').onclick = () => act(async () => {
   if (conflict && !confirm('原稿已经更新。确定用这份草稿覆盖最新讲稿吗？')) return '已保留草稿';
   const submitted = DigiDrafts.snapshot('script',sku);
   const approved = $('script-approved').checked;
+  if(inReview(sku) && !approved){
+    const msg='请核对当前讲稿的参数、价格和服务承诺，确认无误后勾选此项。';
+    pointAt($('script-approved'),msg,$('script-review'));
+    throw Error(msg);
+  }
+  const product=catalog.products.find(p=>p.sku===sku);
+  if(!approved && product?.status==='active' && product.script_review?.valid &&
+     !confirm('「'+product.name+'」正式稿目前'+(product.script_review.permanent?'长期有效':'有效至 '+product.script_review.until)+'。保存未核对稿会替换正式稿，正式循环和商品点播将等待重新核对。确定继续吗？')){
+    pointAt($('script-approved'),'要保留正式播报，请核对修改内容、勾选此项并确认有效期。',$('script-review'));
+    return '已取消保存，原正式稿仍然有效。';
+  }
   if (approved && Number(box.dataset.version) !== Number(catalog.version)) {
     markScriptDraft();
     box.dataset.version = String(catalog.version);
-    throw new Error('商品资料已更新，请重新核对后再勾选正式讲稿。');
+    const msg='商品资料已更新，请重新核对后再勾选正式讲稿。';
+    pointAt($('script-approved'),msg,$('script-review'));
+    throw new Error(msg);
   }
-  const until = approved ? $('script-until').value : '';
-  if (approved && !until) throw new Error('请选择讲稿核对有效期');
-  const r = await api('/v1/catalog/scripts', {sku,texts,approved_until:until,
+  const permanent=approved && $('script-permanent').checked && !!catalog.supports_permanent;
+  const until = approved && !permanent ? $('script-until').value : '';
+  const date=$('script-until');
+  const invalid=!until?'请填写核对有效至哪一天。':date.min&&until<date.min?'该日期已过期，请选择 '+date.min+' 或以后的日期。':
+    date.max&&until>date.max?'超出商品资料有效期，最晚可填 '+date.max+'。':'';
+  if(approved && !permanent && invalid){
+    pointAt(date,invalid,$('script-review'));
+    throw Error(invalid);
+  }
+  const r = await api('/v1/catalog/scripts', {sku,texts,approved_until:until, ...(permanent?{approved_permanent:true}:{}),
     expected_version:Number(catalog.version)});
   if (catalog) {
     catalog.scripts = r.scripts;
     catalog.version = r.version;
-    const product = catalog.products.find(p => p.sku === sku);
-    if (product) product.script_review = r.review;
+    const updated = catalog.products.find(p => p.sku === sku);
+    if (updated) updated.script_review = r.review;
   }
   const saved = submitted();
   if (!saved) DigiDrafts.rebase(sku,texts);
@@ -1070,8 +1308,12 @@ $('btn-script-save').onclick = () => act(async () => {
       box.dataset.original = JSON.stringify(texts);
       DigiDrafts.scriptNote(sku);
     }
+    if(saved && page==='sec-studio' && inReview(sku) && r.review?.valid){
+      Showcase.reviewed(sku,r.review.until);
+      location.hash='#sec-switch';
+    }
   }
-  return r;
+  return r.review?.permanent?'正式稿已保存，长期有效。':r.review?.valid?'正式稿已保存，有效至 '+r.review.until+'（含当天）。':'已保存未核对稿，正式使用前请完成核对。';
 });
 function editProduct(product) {
   if (DigiDrafts.get('product') && !confirm('当前表单有未提交的草稿。确定丢弃草稿并切换表单吗？')) return;
@@ -1087,7 +1329,69 @@ function editProduct(product) {
   }
   $(product ? 'product-name' : 'product-sku').focus();
 }
+const recycleDialog = $('recycle-dialog');
+let recycleTarget = null;
+function openRecycle(sku, restore) {
+  const product = (restore ? catalog.trash : catalog.products).find(p=>p.sku === sku);
+  if (!product || recycleDialog.open) return;
+  const numbers = catalog.product_links?.[sku] || [];
+  const blocked = latest.card.sku === sku ? '这是当前商品，请先在「商品切换」切换到其他商品。'
+    : numbers.length ? '请先在「商品切换」解除 '+numbers.join('、')+' 号链接的绑定并保存。'
+    : lastSample?.shop?.armed ? '自动切卡已启用，请先转人工再管理回收站。' : '';
+  recycleTarget = {sku,restore,version:catalog.version};
+  $('recycle-title').textContent = blocked ? '商品正在使用' : restore ? '恢复本地商品？' : '删除本地商品？';
+  $('recycle-name').textContent = product.name + ' · ' + sku;
+  $('recycle-description').textContent = blocked || (restore ?
+    '商品和原讲稿将回到列表，核对日期保持不变。恢复后不会自动切卡。' :
+    '移入回收站后，商品将退出本地讲解、问答和切换列表。资料、讲稿、原编号和别名会保留，可随时恢复。不会下架微信小店商品或删除视频文件。');
+  $('recycle-error').hidden = true;
+  $('recycle-cancel').textContent = blocked ? '知道了' : '取消';
+  $('recycle-confirm').hidden = !!blocked;
+  $('recycle-confirm').textContent = restore ? '确认恢复' : '移入回收站';
+  $('recycle-confirm').className = restore ? 'primary' : 'danger';
+  recycleDialog.showModal();
+}
+$('trash-toggle').onclick = () => {
+  const box = $('product-trash');
+  box.hidden = !box.hidden;
+  $('trash-toggle').setAttribute('aria-expanded',String(!box.hidden));
+};
+$('trash-list').onclick = e => {
+  const button = e.target.closest('[data-restore-sku]');
+  if (button) openRecycle(button.dataset.restoreSku,true);
+};
+$('recycle-cancel').onclick = () => recycleDialog.close();
+recycleDialog.oncancel = e => { if ($('recycle-confirm').disabled) e.preventDefault(); };
+$('recycle-confirm').onclick = async () => {
+  const btn = $('recycle-confirm');
+  if (!recycleDialog.open || btn.hidden || btn.disabled || !recycleTarget) return;
+  const {sku,restore,version} = recycleTarget;
+  btn.disabled = $('recycle-cancel').disabled = true;
+  btn.dataset.busy = '1';
+  try {
+    const res = await api('/v1/catalog/products/'+(restore?'restore':'delete'),
+      {sku,expected_version:version,confirmed:true});
+    recycleDialog.close();
+    feedback(res.note);
+    loadDetails();
+    refresh();
+  } catch (err) {
+    if (!authed) recycleDialog.close();
+    $('recycle-error').textContent = err.message;
+    $('recycle-error').hidden = false;
+    btn.hidden = true;
+    $('recycle-cancel').textContent = '返回列表';
+    loadDetails();
+  } finally {
+    delete btn.dataset.busy;
+    btn.disabled = $('recycle-cancel').disabled = false;
+  }
+};
 $('products-body').addEventListener('click',e=>{
+  const review=e.target.closest('[data-review-sku]');
+  if(review)return openCorrection('script',review.dataset.reviewSku,inReview(review.dataset.reviewSku));
+  const remove = e.target.closest('[data-delete-sku]');
+  if (remove) return openRecycle(remove.dataset.deleteSku,false);
   const button = e.target.closest('[data-edit-sku]');
   if (!button) return;
   const product = catalog?.products.find(p=>p.sku===button.dataset.editSku);
@@ -1135,29 +1439,6 @@ $('btn-engine-restart').onclick = () => {
     return r;
   });
 };
-$('avatar-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const file = $('avatar-video').files[0];
-  if (!file) { $('avatar-task-msg').textContent = '请选择一段正脸说话视频'; return; }
-  let aid = $('avatar-id').value.trim();
-  if (!aid) { aid = 'wav2lip256_' + Date.now().toString(36); $('avatar-id').value = aid; }
-  const fd = new FormData();
-  fd.append('model', $('avatar-model').value);
-  fd.append('avatar_id', aid);
-  fd.append('video_file', file);
-  fd.append('img_size', $('avatar-size').value || '256');
-  fd.append('bbox_shift', $('avatar-bbox').value || '0');
-  fd.append('pads', $('avatar-pads').value || '0 10 0 0');
-  fd.append('face_det_batch_size', $('avatar-facedet').value || '4');
-  try {
-    $('avatar-task-msg').textContent = '正在上传并提交生成任务…';
-    const r = await upload('/v1/avatars/generate', fd);
-    $('avatar-task-msg').textContent = '任务已提交：' + JSON.stringify(r).slice(0, 180);
-    loadAvatarTasks();
-  } catch (e) {
-    $('avatar-task-msg').textContent = '提交失败：' + e.message;
-  }
-});
 $('btn-avatar-refresh').onclick = () => loadDetails();
 
 /* ---- voices / llm / tts ---- */
@@ -1206,19 +1487,23 @@ $('btn-voice-preview').onclick = () => act(async () => {
 });
 $('btn-llm-save').onclick = () => act(async () => {
   const submitted = DigiDrafts.snapshot('llm');
+  if(!$('llm-temp').checkValidity())throw Error('回复随机性应为 0 到 1 之间的数字');
   const p = {
     enabled: $('llm-enabled').checked, mode: $('llm-mode').value,
     base_url: $('llm-base').value.trim(), model: $('llm-model').value.trim(),
     temperature: parseFloat($('llm-temp').value || '0.4'),
+    thinking:$('llm-thinking').value,clear_api_key:$('llm-clear').checked,
     system_prompt: $('llm-prompt').value,
   };
   const key = $('llm-key').value.trim();
   if (key) p.api_key = key;
   const r = await api('/v1/models/llm/save', p);
+  if(p.clear_api_key)$('llm-clear').checked=false;
   if ($('llm-key').value.trim() === key) $('llm-key').value = '';
   $('llm-msg').textContent = '已保存';
   DigiDrafts.applied('llm',p);
   if (submitted() && !DigiDrafts.hasPendingSettings('llm')) modelDrafts.delete('llm');
+  updateModelOptions();
   return r;
 });
 $('break-in-ready').onchange = () => { $('break-in-enabled').dataset.edited = '1'; };
@@ -1236,6 +1521,7 @@ $('btn-break-in').onclick = () => act(async () => {
 });
 
 $('btn-llm-test').onclick = () => act(async () => {
+  requireSavedModel('llm');
   $('llm-msg').textContent = '正在调用模型…';
   try {
     const r = await api('/v1/models/llm/test', {});
@@ -1252,17 +1538,21 @@ $('btn-tts-save').onclick = () => act(async () => {
     enabled: $('tts-enabled').checked, base_url: $('tts-base').value.trim(),
     model: $('tts-model').value.trim(), voice: $('tts-voice').value.trim(),
     format: $('tts-format').value,
+    pcm_rate:Number($('tts-rate').value),clear_api_key:$('tts-clear').checked,
   };
   const key = $('tts-key').value.trim();
   if (key) p.api_key = key;
   const r = await api('/v1/models/tts/save', p);
+  if(p.clear_api_key)$('tts-clear').checked=false;
   if ($('tts-key').value.trim() === key) $('tts-key').value = '';
   $('tts-msg').textContent = '已保存';
   DigiDrafts.applied('tts',p);
   if (submitted() && !DigiDrafts.hasPendingSettings('tts')) modelDrafts.delete('tts');
+  updateModelOptions();
   return r;
 });
 $('btn-tts-test').onclick = () => act(async () => {
+  requireSavedModel('tts');
   $('tts-msg').textContent = '正在合成测试音频…';
   try {
     const r = await api('/v1/models/tts/test', {});
@@ -1304,10 +1594,243 @@ $('quick-send').onsubmit = async ev => {
   finally { button.disabled = false; }
 };
 
+const LiveTools = (() => {
+  const say = $('say-text'), line = $('line-text'), picker = $('line-select'), approved = $('line-approved');
+  let scope, sku, view, status, sending = false, editing = false, loading = false, saving = false;
+  let sheet, token = 0, receipt, checking = false, lineMessage = '';
+  function note(id, text, cls='') {
+    const el = $(id);
+    if (el.textContent !== text) el.textContent = text;
+    el.className = 'live-tip ' + cls;
+  }
+  function sayControls() {
+    const p = latest.playout;
+    const issue = view.paused ? '请先检查状态并继续排播。'
+      : !view.valid || !view.reachable ? '请先连接数字人和舞台。'
+      : !view.hasCard || view.pending || p.spotlight ? '请先确认当前商品，等待切换或商品点播结束。'
+      : view.shelfIssue;
+    const disabled = sending || !!issue || !say.value.trim();
+    $('say-now').disabled = $('say-after').disabled = disabled;
+    say.disabled = !sku;
+    $('say-count').textContent = say.value.length + ' / 300';
+    if (sending) note('say-note','正在准备语音，原讲解继续…');
+    else if (status && !issue) note('say-note',status.text,status.cls);
+    else note('say-note',issue || '立即插播会打断循环讲解，接着播会等当前段结束。Ctrl + Enter 可立即插播。',issue ? 'issue' : '');
+  }
+  function report(text, cls='success') {
+    status = {text,cls};
+    sayControls();
+  }
+  async function checkReceipt(s) {
+    const id = receipt;
+    if (!id || checking) return;
+    if (s.playout.current?.id === id) return report('正在临时播报');
+    if (s.queue.some(q=>q.id === id)) return;
+    checking = true;
+    try {
+      const data = await api('/v1/utterances');
+      if (receipt !== id) return;
+      const row = data.utterances.find(u=>u.id === id);
+      if (['queued','dispatching','playing'].includes(row?.state)) return;
+      receipt = null;
+      if (row?.state === 'played') report('临时播报已完成');
+      else if (row?.state === 'canceled') report('临时播报已取消，请到播报记录查看原因。','issue');
+      else report('未能确认播报结果，请先查看播报记录。','issue');
+    } catch { /* 下次同步重新核对，绝不自动重发 */ }
+    finally { checking = false; }
+  }
+  async function send(timing) {
+    if (sending || $('say-now').disabled) return;
+    const text = say.value.trim(), s = latest, owner = scope;
+    const submitted = DigiDrafts.snapshot('direct',sku);
+    sending = true;
+    $('say-box').dataset.busy = '1';
+    receipt = status = null;
+    sayControls();
+    try {
+      const result = await api('/v1/playout/say',{text,timing,room_id:s.room,sku,
+        card_epoch:s.card.card_epoch,catalog_version:s.stats.catalog_version,
+        session_epoch:s.stage.session_epoch,run_epoch:s.run.run_epoch});
+      if (owner !== scope) return;
+      const cleared = submitted();
+      if (cleared) say.value = '';
+      receipt = result.id;
+      if (cleared) report(result.wait ? '已排队，等当前内容结束后播报。' : '临时播报已加入队列。');
+      else receipt = null;
+      refresh();
+    } catch (e) {
+      if (owner === scope) report(e.message + ' · 重试前请查看待播队列。','issue');
+    } finally { sending = false; delete $('say-box').dataset.busy; sayControls(); }
+  }
+  say.oninput = () => {
+    status = receipt = null;
+    if (say.value.trim()) DigiDrafts.update('direct',sku,{text:say.value});
+    else DigiDrafts.saved('direct',sku);
+    sayControls();
+  };
+  say.onkeydown = e => {
+    if (e.ctrlKey && e.key === 'Enter' && !e.isComposing && !e.repeat) {
+      e.preventDefault();
+      send('now');
+    }
+  };
+  $('say-now').onclick = () => send('now');
+  $('say-after').onclick = () => send('after');
+
+  function position() {
+    const tools = latest.live_tools;
+    if (!sheet?.lines.length) return 0;
+    return tools.paragraph ?? (latest.playout.continuous ? 0 : tools.cursor % sheet.lines.length);
+  }
+  function lineControls() {
+    const ready = !!sheet?.lines.length, busy = saving || loading;
+    const stale = ready && (sheet.sku !== sku || latest.card.card_epoch !== sheet.epoch ||
+      sheet.version !== latest.stats.catalog_version || sheet.conflict);
+    const formal = !!(sheet?.until||sheet?.permanent);
+    const reason = stale ? '原稿或商品已变化，草稿保留在本机。请先复制要保留的文字，再点重载。'
+      : !sku ? '请先选择商品。'
+      : !ready ? lineMessage || '暂无循环稿，请到完整讲稿添加。'
+      : latest.mode === 'live' && !formal ? '请先在完整讲稿核对正式稿有效期。'
+      : view.pending || latest.playout.spotlight ? '商品正在切换或点播，请稍后再保存。'
+      : view.shelfIssue ? view.shelfIssue
+      : DigiDrafts.get('script',sku) ? '完整讲稿还有草稿，请先处理该草稿再改本段。' : '';
+    picker.disabled = $('line-locate').disabled = !ready || busy || !!stale;
+    $('line-reload').disabled = busy || !sku;
+    line.readOnly = !ready || busy || !!stale;
+    $('line-review').hidden = !formal;
+    approved.disabled = !!reason || busy;
+    $('line-save').disabled = !!reason || busy || !line.value.trim() || (formal && !approved.checked)
+      || line.value.trim() === sheet?.lines[sheet.index];
+    const where = latest.live_tools.paragraph == null && latest.playout.continuous
+      ? '短稿整组播出，下一轮生效。' : '排播位置在第 ' + (position()+1) + ' 段。已开口的段落下轮生效。';
+    note('line-note', busy ? (saving ? '正在保存…' : '正在读取讲稿…') : reason || lineMessage || where,
+      !busy && reason ? 'issue' : '');
+  }
+  function select(index, draft) {
+    sheet.index = index;
+    picker.value = String(index);
+    approved.checked = false;
+    line.value = draft?.value.text ?? sheet.lines[index] ?? '';
+    lineMessage = draft ? '已恢复本机草稿，尚未用于播报。' : '';
+    lineControls();
+  }
+  function choose(index) {
+    if (index === sheet.index) return;
+    if (DigiDrafts.get('line',sku) && !confirm('切换段落会丢弃当前段的未保存修改，继续吗？')) {
+      picker.value = String(sheet.index);
+      return;
+    }
+    DigiDrafts.saved('line',sku);
+    select(index);
+  }
+  async function load() {
+    const id = ++token, epoch = latest.card.card_epoch;
+    sheet = null;
+    picker.replaceChildren();
+    lineMessage = line.value = '';
+    loading = !!sku;
+    lineControls();
+    if (!sku) return;
+    try {
+      const cat = await api('/v1/catalog');
+      if (token !== id) return;
+      const lines = cat.scripts.filter(s=>s.sku===sku).map(s=>s.text);
+      const review = cat.products.find(p=>p.sku===sku)?.script_review;
+      const draft = DigiDrafts.get('line',sku);
+      const conflict = draft && (draft.base !== cat.version || lines[draft.value.index] == null);
+      sheet = {sku,epoch,version:cat.version,lines,conflict,until:review?.valid ? review.until : '',permanent:!!review?.permanent};
+      $('line-until').textContent = '已核对本段及报价，'+(sheet.permanent?'讲稿长期有效':'有效至 '+sheet.until);
+      lines.forEach((text,i)=>picker.add(new Option('第 '+(i+1)+' 段 · '+text.slice(0,36),String(i))));
+      select(draft?.value.index ?? position(),draft);
+    } catch (e) { if (token === id) lineMessage = e.message; }
+    finally { if (token === id) { loading = false; lineControls(); } }
+  }
+  picker.onchange = () => choose(Number(picker.value));
+  $('line-locate').onclick = () => choose(position());
+  $('line-reload').onclick = () => {
+    if (DigiDrafts.get('line',sku) && !confirm('丢弃本段草稿，重新读取最新讲稿？')) return;
+    DigiDrafts.saved('line',sku);
+    load();
+  };
+  approved.onchange = lineControls;
+  line.oninput = () => {
+    approved.checked = false;
+    lineMessage = '';
+    if (line.value !== sheet.lines[sheet.index])
+      DigiDrafts.update('line',sku,{text:line.value,index:sheet.index},sheet.version);
+    else DigiDrafts.saved('line',sku);
+    lineControls();
+  };
+  $('line-save').onclick = async () => {
+    if ($('line-save').disabled) return;
+    const current = sheet, submitted = DigiDrafts.snapshot('line',sku);
+    saving = true;
+    $('line-box').dataset.busy = '1';
+    lineControls();
+    try {
+      const r = await api('/v1/catalog/scripts/line',{sku,index:current.index,text:line.value.trim(),
+        approved_until:current.until,...(current.permanent?{approved_permanent:true}:{}),expected_version:current.version,card_epoch:current.epoch});
+      if (sheet !== current) return;
+      submitted();
+      sheet.lines[r.index] = r.text;
+      sheet.version = r.version;
+      picker.options[r.index].text = '第 '+(r.index+1)+' 段 · '+r.text.slice(0,36);
+      approved.checked = false;
+      line.value = r.text;
+      lineMessage = '第 '+(r.index+1)+' 段已保存，下次讲到这里就用新稿。';
+      feedback(lineMessage);
+      await refresh();
+    } catch (e) {
+      if (sheet === current) { lineMessage = e.message; feedback(e.message,true); }
+    } finally { saving = false; delete $('line-box').dataset.busy; lineControls(); }
+  };
+  function open(group) {
+    editing = group === 'line';
+    $('mode-edit').setAttribute('aria-pressed',String(editing));
+    $('mode-say').setAttribute('aria-pressed',String(!editing));
+    $('say-box').hidden = editing;
+    $('line-box').hidden = !editing;
+    if (editing && !loading && !saving && (!sheet || !DigiDrafts.get('line',sku))) load();
+    if (!editing) say.focus();
+  }
+  $('mode-edit').onclick = () => open('line');
+  $('mode-say').onclick = () => open('direct');
+  $('all-lines').onclick = () => { jumpToScript = sku; };
+  function draw(sample) {
+    const s = sample.state;
+    $('live-tools').hidden = !s.live_tools;
+    $('tools-upgrade').hidden = !!s.live_tools;
+    if (!s.live_tools) return;
+    view = {...Studio.describe(s,sample.health,sample.desktop),reachable:sample.health.engine_reachable === true};
+    const key = JSON.stringify([sample.draft_scope,s.mode,s.room,s.card.sku]);
+    if (key !== scope) {
+      scope = key;
+      sku = s.card.sku;
+      ++token;
+      loading = false;
+      status = receipt = sheet = null;
+      say.value = DigiDrafts.get('direct',sku)?.value.text || '';
+      if (editing) load();
+    }
+    sayControls();
+    if (editing) lineControls();
+    checkReceipt(s);
+  }
+  function discard(item) {
+    if (item.sku !== sku) return;
+    if (item.group === 'direct') { say.value = ''; sayControls(); }
+    else if (editing) load();
+    else sheet = null;
+  }
+  return {draw,open,discard};
+})();
+
 Studio.mount();
 DigiDrafts.mount();
 ScriptImporter.mount();
 Showcase.mount();
+AvatarJobs.mount();
+Replies.mount();
 DigiDesktop.mount();
 document.querySelectorAll('section table').forEach(table => {
   const wrap = document.createElement('div');

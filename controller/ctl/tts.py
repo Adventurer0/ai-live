@@ -15,6 +15,8 @@ import urllib.request
 import wave
 from pathlib import Path
 
+from .model_settings import PCM_RATES
+
 FFMPEG_CANDIDATES = [
     r"C:\ffmpeg\bin\ffmpeg.exe",
 ]
@@ -131,6 +133,18 @@ def synthesize(cfg, text, timeout=60):
         raise TTSError("TTS 返回空音频")
     if ctype and "json" in ctype:
         raise TTSError("TTS 返回 JSON 而非音频：" + data.decode("utf-8", "replace")[:200])
+    if body["response_format"] == "pcm" and not _wav_info(data):
+        # 无文件头的单声道 s16le 不能靠 ffmpeg 猜采样率。先包装为 WAV，再统一转码。
+        rate = cfg.get("pcm_rate", 24000)
+        if type(rate) is not int or rate not in PCM_RATES or len(data) % 2:
+            raise TTSError("请检查 PCM 采样率及单声道 16 位音频格式")
+        if data.startswith((b"RIFF", b"ID3", b"OggS", b"fLaC")) or ctype.lower().startswith("text/"):
+            raise TTSError("返回内容与所选的 PCM 格式不符，请核对语音服务设置")
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as writer:
+            writer.setparams((1, 2, rate, 0, "NONE", ""))
+            writer.writeframes(data)
+        data = buf.getvalue()
     wav = normalize_wav(data, timeout=timeout)
     return {"wav": wav, "bytes": len(wav), "latency_ms": int((time.time() - started) * 1000),
             "content_type": ctype}

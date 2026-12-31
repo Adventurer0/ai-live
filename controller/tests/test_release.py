@@ -1,4 +1,5 @@
 """只打包临时目录内的占位文件，检查归档边界与解压后的文件。"""
+import ast
 from contextlib import redirect_stdout
 import io
 from pathlib import Path
@@ -15,6 +16,18 @@ SEVEN = shutil.which("7z") or r"C:\Program Files\7-Zip\7z.exe"
 
 
 class ReleaseTest(unittest.TestCase):
+    def test_controller_imports_are_included(self):
+        # 只检查发布模块用到的本地依赖，避免把废弃的屏幕采集等工具重新打包。
+        modules = {Path(item).stem for item in release.SOURCE if item.startswith("controller/ctl/")}
+        root = Path(__file__).resolve().parents[1] / "ctl"
+        for module in modules:
+            tree = ast.parse((root / (module + ".py")).read_text("utf-8-sig"))
+            for stmt in ast.walk(tree):
+                if isinstance(stmt, ast.ImportFrom) and stmt.level == 1:
+                    local = {stmt.module.split(".")[0]} if stmt.module else {alias.name for alias in stmt.names}
+                    self.assertFalse(local - modules, f"{module} missing {local - modules}")
+        self.assertNotIn("screen_ocr", modules)
+
     def setUp(self):
         parent = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.source = parent / "project"

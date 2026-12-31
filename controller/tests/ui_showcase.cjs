@@ -49,7 +49,7 @@ async function controls(browser){
   await page.setContent('<div style="overflow:auto;height:110px">'+list()+'</div>');
   const roster=(await run()).rows;
   assert.deepEqual(roster.map(r=>[r.number,r.price,r.priceKind,r.canStart]),
-    [[1,'100','fixed',false],[2,'150','promotion',true],[3,'120','from',false],[4,'','unknown',false]]);
+    [[1,'100','fixed',false],[2,'150','promotion',true],[3,'120','from',false],[4,'200','pair',true]]);
   assert.equal(roster[0].title,'样例箱包1号展示');
   assert.equal(roster[1].id,'99990000000002');
   assert.equal(roster[1].originalPrice,'199');
@@ -59,6 +59,18 @@ async function controls(browser){
   assert.ok((await run({op:'take',previous:1,target:2,expected:roster.map(r=>({...r,priceKind:'fixed'}))})).error);
   assert.deepEqual(await run({op:'take',previous:1,target:2,expected:roster}),{clicked:true});
   assert.equal(await page.locator('[data-ran]').count(),1);
+  await page.setContent(shelfRow(1,'¥1280','结束讲解')+
+    shelfRow(2,'原价 ¥1,550 自动领券 券后价 ¥1,450')+
+    shelfRow(3,'<i>¥</i><b>1450</b><s>￥1550</s>')+shelfRow(4,'原价1550元 优惠券100元')+
+    shelfRow(5,'¥1450 - ¥1550')+shelfRow(6,'券后价1450元')+shelfRow(7,'¥1550 减¥100 券后¥1399')+
+    shelfRow(8,'￥1550 起')+shelfRow(9,'¥1550 ¥1450'));
+  const promo=(await run()).rows;
+  assert.deepEqual(promo.map(r=>[r.priceKind,r.price,r.originalPrice]),[
+    ['fixed','1280',''],['coupon','1450','1550'],['pair','1450','1550'],['pair','1450','1550'],
+    ['from','1450',''],['coupon','1450',''],['unknown','',''],['from','1550',''],['pair','1450','1550']]);
+  assert.ok((await run({op:'take',previous:1,target:3,expected:promo})).error);
+  assert.ok((await run({op:'take',previous:1,target:3,expected:promo,confirmedPair:9})).error);
+  assert.deepEqual(await run({op:'take',previous:1,target:3,expected:promo,confirmedPair:3}),{clicked:true});
   await page.setContent(list()+shelfRow(6,'¥150','讲解','99990000000002'));
   assert.equal((await run()).error,'ambiguous');
   const startShelf='<button>添加商品</button><button>搜索</button><button>待播商品</button><button>分类</button>';
@@ -284,11 +296,179 @@ async function run(browser,origin){
     throw e;
   }
 }
-(async()=>{
+async function coupons(browser,origin){
+  const page=await browser.newPage({viewport:{width:1366,height:840}});
+  page.setDefaultTimeout(6000);
+  const errors=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  await page.route('**/*',r=>new URL(r.request().url()).origin===origin?r.continue():r.abort());
+  try{
+    await page.goto(origin+'/control.html#sec-switch');
+    await page.fill('#login-pwd','showcase-ui-test');
+    await page.click('#btn-login');
+    await page.waitForSelector('[data-shelf="2"] [data-coupon]');
+    assert.match(await page.innerText('[data-shelf="2"]'),/商品 ID 变化/);
+    await page.selectOption('[data-shelf="1"] [data-bind="sku"]','BAGONE');
+    await page.click('[data-shelf="2"] [data-coupon]');
+    await page.waitForSelector('#sh-coupon:visible');
+    assert.match(await page.innerText('#sh-coupon-item'),/ID1.*1280/);
+    assert.equal(await page.inputValue('#sh-coupon-quote'),'双电池套餐1450元');
+    assert.equal(await page.inputValue('#sh-original'),'1550');
+    assert.equal(await page.inputValue('#sh-discount'),'100');
+    assert.ok(await page.isDisabled('#sh-coupon-ok'));
+    await page.fill('#sh-discount','101');
+    await page.check('#sh-coupon-verified');
+    assert.ok(await page.isDisabled('#sh-coupon-ok'));
+    await page.fill('#sh-discount','100');
+    assert.ok(!await page.isChecked('#sh-coupon-verified'));
+    await page.check('#sh-coupon-verified');
+    const shot=async id=>{
+      const dir=process.env.DIGILIVE_SHOP_SHOTS;
+      if(dir)await page.screenshot({path:path.join(dir,id+'.png'),animations:'disabled'});
+    };
+    await shot('coupon');
+    await page.setViewportSize({width:390,height:844});
+    assert.ok(await page.locator('#sh-coupon').evaluate(d=>d.scrollWidth<=d.clientWidth+1));
+    await shot('mobile-coupon');
+    await page.setViewportSize({width:1366,height:840});
+    await page.click('#sh-coupon-ok');
+    await page.waitForSelector('[data-shelf="2"] small:text("待保存")');
+    const response=page.waitForResponse(r=>r.url().endsWith('/v1/showcase') && r.request().method()==='POST' &&
+      r.request().postDataJSON().action==='save');
+    await page.click('#sh-save');
+    const saved=await (await response).json();
+    assert.deepEqual(saved.conflicts,{});
+    assert.equal(saved.coupons['2'].final,'1450');
+    assert.deepEqual(saved.settings.links.map(b=>[b.number,b.product_id,b.quote]),
+      [[1,'ID1','单电池款1280元'],[2,'ID2','双电池套餐1450元']]);
+    assert.equal(saved.armed,false);
+    await page.reload();
+    await page.waitForSelector('[data-shelf="2"] small:text("本场已核价")');
+    await page.locator('[data-shelf="2"]').scrollIntoViewIfNeeded();
+    await shot('coupon-saved');
+    await page.fill('#sh-input','2号多少钱');
+    await page.click('#sh-plan');
+    await page.waitForSelector('#sh-result:text("券后1450")');
+    assert.deepEqual(errors,[]);
+    console.log('PASS: session coupon, stale ID replacement, net quote, explicit consent, server save and silent preview');
+  }catch(e){
+    console.error('coupon errors',errors,await page.locator('#sh-alert').textContent().catch(()=>'?'));
+    throw e;
+  }finally{await page.close()}
+}
+async function reviewFlow(browser,origin){
+  const page=await browser.newPage({viewport:{width:1366,height:850}});
+  page.setDefaultTimeout(6500);
+  const errors=[],writes=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  const shot=async name=>{
+    const dir=process.env.DIGILIVE_SHOP_SHOTS;
+    if(dir)await page.screenshot({path:path.join(dir,name+'.png'),animations:'disabled'});
+  };
+  await page.route('**/*',r=>{
+    const req=r.request(),url=new URL(req.url());
+    if(url.origin!==origin)return r.abort();
+    if(req.method()==='POST')writes.push([url.pathname,req.postDataJSON()]);
+    return r.continue();
+  });
+  try{
+    await page.goto(origin+'/control.html#sec-switch');
+    await page.fill('#login-pwd','showcase-ui-test');
+    await page.click('#btn-login');
+    await page.waitForSelector('[data-shelf="3"]');
+    await page.waitForSelector('#sh-reviews:has-text("2026-12-29")');
+    await page.click('[data-shelf="3"] [data-confirm-id]');
+    await page.click('[data-sh-tab="talks"]');
+    await page.fill('#sh-seconds','41');
+    await page.fill('#sh-scripts textarea[data-sku="BAGTWO"]','我的短讲草稿。');
+    await page.click('#sh-save');
+    await page.waitForSelector('#script-approved:focus');
+    assert.equal(await page.inputValue('#script-sku'),'BAGTWO');
+    assert.equal(await page.isChecked('#script-approved'),false);
+    assert.equal(await page.inputValue('#script-until'),'');
+    assert.equal(await page.getAttribute('#script-until','min'),'2026-12-30');
+    assert.equal(await page.getAttribute('#script-until','max'),'2027-01-31');
+    assert.match(await page.innerText('#script-review-status'),/已过期/);
+    assert.ok(await page.locator('#script-review').evaluate(el=>el.getBoundingClientRect().top>50&&el.getBoundingClientRect().bottom<innerHeight));
+    await shot('review-expired');
+    await page.click('#btn-script-save');
+    await page.waitForSelector('#field-error:text("勾选")');
+    await page.check('#script-approved');
+    await page.click('#btn-script-save');
+    await page.waitForSelector('#script-until:focus');
+    await page.fill('#script-until','2026-12-29');
+    await page.click('#btn-script-save');
+    await page.waitForSelector('#field-error:text("已过期")');
+    await page.fill('#script-until','2027-02-01');
+    await page.click('#btn-script-save');
+    await page.waitForSelector('#field-error:text("最晚可填")');
+    assert.ok(!writes.some(([k,d])=>k==='/v1/catalog/scripts'||d.action==='save'));
+    await page.click('#script-use-limit');
+    assert.equal(await page.inputValue('#script-until'),'2027-01-31');
+    await page.setViewportSize({width:390,height:844});
+    await page.locator('#script-review').scrollIntoViewIfNeeded();
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    await shot('review-mobile');
+    await page.click('#btn-script-save');
+    await page.waitForSelector('#sh-alert:text("已核对至")');
+    const updates=writes.filter(([path])=>path==='/v1/catalog/scripts');
+    assert.equal(updates.length,1);
+    assert.equal(updates[0][1].sku,'BAGTWO');
+    assert.equal(updates[0][1].approved_until,'2027-01-31');
+    assert.equal(updates[0][1].texts.length,10);
+    assert.equal(writes.filter(([,p])=>p.action==='save').length,0);
+    await page.click('[data-sh-tab="talks"]');
+    assert.equal(await page.inputValue('#sh-seconds'),'41');
+    const talk='#sh-scripts textarea[data-sku="BAGTWO"]';
+    assert.equal(await page.inputValue(talk),'我的短讲草稿。');
+    await page.fill(talk,'');
+    await page.click('[data-sh-tab="links"]');
+    await page.click('#sh-save');
+    await page.waitForSelector(talk+':focus');
+    await page.fill(talk,'我的短讲草稿。');
+    await page.click('#sh-save');
+    await page.waitForSelector('#sh-dirty:text("配置已保存")');
+    const settings=writes.find(([,p])=>p.action==='save')[1];
+    assert.equal(settings.links.find(b=>b.sku==='BAGTWO').product_id,'ID3');
+    await page.setViewportSize({width:1366,height:850});
+    await page.click('nav a[href="#sec-studio"]');
+    await page.click('[data-review-sku="BAGONE"]');
+    await page.waitForSelector('#script-until:focus');
+    assert.equal(await page.inputValue('#script-sku'),'BAGONE');
+    assert.ok(await page.isHidden('#review-back'));
+    assert.equal(await page.textContent('#btn-script-save'),'保存正式稿');
+    await page.check('#script-permanent');
+    assert.ok(await page.isHidden('#script-until'));
+    await page.click('#btn-script-save');
+    await page.waitForSelector('#script-review-status:has-text("长期有效")');
+    assert.ok(await page.isChecked('#script-permanent'));
+    const permanent=writes.filter(([path])=>path==='/v1/catalog/scripts').at(-1)[1];
+    assert.equal(permanent.approved_permanent,true);
+    assert.equal(permanent.approved_until,'');
+    await shot('permanent');
+    await page.fill('#script-editor textarea:first-of-type','修改一句，保留未提交的改稿。');
+    assert.equal(await page.textContent('#btn-script-save'),'保存为未核对稿');
+    let warning='';
+    page.once('dialog',async dialog=>{warning=dialog.message();await dialog.dismiss()});
+    await page.click('#btn-script-save');
+    await page.waitForSelector('#script-approved:focus');
+    assert.match(warning,/保存未核对稿会替换正式稿/);
+    assert.equal(await page.inputValue('#script-editor textarea:first-of-type'),'修改一句，保留未提交的改稿。');
+    assert.equal(writes.filter(([k])=>k==='/v1/catalog/scripts').length,2);
+    assert.ok(writes.every(([,p])=>!p.action||['read','save'].includes(p.action)));
+    assert.deepEqual(errors,[]);
+    console.log('PASS: expired script guidance, correct product, day limits, return to draft, no implicit review or automatic card change');
+  }catch(e){
+    await shot('review-failed');
+    console.error('review errors',errors,await page.locator('#sh-alert').textContent().catch(()=>'?'));
+    throw e;
+  }finally{await page.close()}
+}
+async function suite(test,extra=[]){
   const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith('CTL_')));
   env.CTL_TOKEN='showcase-ui-test';
   env.PYTHONDONTWRITEBYTECODE='1';
-  const child=spawn(process.env.DIGILIVE_TEST_PYTHON||'python',['-B','-X','utf8',path.join(__dirname,'test_showcase.py'),'--serve-ui'],
+  const child=spawn(process.env.DIGILIVE_TEST_PYTHON||'python',['-B','-X','utf8',path.join(__dirname,'test_showcase.py'),'--serve-ui',...extra],
     {env,windowsHide:true,stdio:['pipe','pipe','inherit']});
   const exit=once(child,'exit');
   let browser;
@@ -298,11 +478,122 @@ async function run(browser,origin){
     const localChrome=path.join(process.env.LOCALAPPDATA||'','Google/Chrome/Application/chrome.exe');
     browser=await chromium.launch({executablePath:process.env.CHROME_EXE||(fs.existsSync(localChrome)?localChrome:undefined),
                                   headless:true,args:['--disable-gpu','--disable-background-networking']});
-    await run(browser,'http://127.0.0.1:'+port);
+    await test(browser,'http://127.0.0.1:'+port);
   }finally{
     if(browser)await browser.close();
     child.stdin.end('\n');
     const [code]=await exit;
     if(code)process.exitCode=1;
   }
-})().catch(err=>{console.error(err);process.exitCode=1});
+}
+
+async function replyFlow(browser,origin){
+  const page=await browser.newPage({viewport:{width:1366,height:850}});
+  const errors=[],writes=[];
+  page.setDefaultTimeout(5000);
+  page.on('pageerror',e=>errors.push(e.message));
+  const shot=async name=>{
+    const dir=process.env.DIGILIVE_SHOP_SHOTS;
+    if(dir)await page.screenshot({path:path.join(dir,name+'.png'),animations:'disabled'});
+  };
+  await page.route('**/*',r=>{
+    const req=r.request(),url=new URL(req.url());
+    if(url.origin!==origin)return r.abort();
+    if(req.method()==='POST')writes.push([url.pathname,req.postDataJSON().action]);
+    return r.continue();
+  });
+  try{
+    await page.goto(origin+'/control.html#sec-live');
+    await page.fill('#login-pwd','showcase-ui-test');
+    await page.click('#btn-login');
+    await page.click('#feed .rr-shortcut');
+    await page.waitForSelector('#rr-title:text("登机与托运")');
+    assert.equal(await page.inputValue('#rr-sku'),'BAGONE');
+    assert.match(await page.innerText('#rr-preview'),/93.6瓦时/);
+    assert.match(await page.innerText('#rr-history'),/航司/);
+    assert.match(await page.innerText('#rr-related-title'),/3 种/);
+    await shot('reply-editor');
+    const blocked='电池有3c认证，放包里就可以过安检了。';
+    await page.fill('#rr-text',blocked);
+    await page.click('#rr-more summary');
+    await page.check('#rr-targets [value="BAGTWO"]');
+    await page.click('#rr-save');
+    await page.waitForSelector('#rr-error [data-word="就可以过安检"]');
+    assert.equal(await page.locator('.rr-issue').count(),2);
+    assert.match(await page.innerText('#rr-error'),/样例乙（BAGTWO）/);
+    assert.equal(await page.inputValue('#rr-text'),blocked);
+    assert.ok(!writes.some(([,a])=>a==='save'));
+    await shot('reply-errors');
+    await page.click('#rr-error [data-word="3c认证"]');
+    assert.equal(await page.locator('#rr-text').evaluate(e=>e.value.slice(e.selectionStart,e.selectionEnd)),'3c认证');
+    await page.click('#rr-error [data-only]');
+    assert.equal(await page.locator('#rr-targets input:checked').count(),1);
+    await page.click('#rr-save');
+    await page.waitForSelector('#rr-error [data-example]');
+    assert.equal(await page.locator('.rr-issue').count(),1);
+    await page.click('#rr-error [data-example]');
+    assert.match(await page.inputValue('#rr-text'),/向所乘航司确认/);
+    await page.click('#rr-undo');
+    assert.equal(await page.inputValue('#rr-text'),blocked);
+    await page.click('#rr-drop');
+    await page.fill('#rr-text','这款的电池是{电池能量}，乘机前请咨询航司。');
+    await page.fill('#rr-question','能上飞机吗');
+    await page.click('#rr-test');
+    await page.waitForSelector('#rr-result:has-text("精确预设")');
+    await page.check('#rr-first');
+    await page.click('#rr-test');
+    await page.waitForSelector('#rr-result:has-text("乘机前请咨询航司")');
+    assert.equal(writes.filter(([,a])=>a==='save').length,1);
+    await page.click('#rr-save');
+    await page.waitForSelector('#rr-status:has-text("已保存")');
+    await page.selectOption('#rr-sku','BAGTWO');
+    await page.waitForSelector('#rr-preview:has-text("88瓦时")');
+    assert.match(await page.innerText('#rr-preview'),/我这边不能替/);
+    await page.selectOption('#rr-sku','BAGONE');
+    await page.waitForSelector('#rr-preview:has-text("乘机前请咨询航司")');
+    await page.fill('#rr-search','上飞机');
+    await page.click('[data-rr-mode="mute"]');
+    await page.click('#rr-test');
+    await page.waitForSelector('#rr-result:has-text("已关闭")');
+    await page.click('#rr-drop');
+    await page.click('#rr-more summary');
+    await page.check('#rr-targets [value="BAGTWO"]');
+    page.once('dialog',d=>d.accept());
+    await page.click('#rr-save');
+    await page.waitForSelector('#rr-status:has-text("样例乙")');
+    await page.click('#rr-new');
+    await page.fill('#rr-questions','怎么清洁\n箱子怎么清洁');
+    await page.fill('#rr-text','请看随附的保养说明。');
+    await page.fill('#rr-question','怎么清洁');
+    await page.click('#rr-test');
+    await page.waitForSelector('#rr-result:has-text("保养说明")');
+    await page.click('#rr-save');
+    await page.waitForSelector('#rr-title:text("怎么清洁")');
+    page.once('dialog',d=>d.accept());
+    await page.click('#rr-delete');
+    await page.waitForSelector('#rr-status:has-text("已删除")');
+    await page.click('nav a[href="#sec-catalog"]');
+    await page.selectOption('#fact-sku','BAGTWO');
+    await page.click('[data-replies-for="fact-sku"]');
+    await page.waitForSelector('#rr-preview:has-text("88瓦时")');
+    assert.match(await page.innerText('#rr-preview'),/请咨询航司/);
+    await page.click('nav a[href="#sec-studio"]');
+    await page.click('#products-body [data-reply-sku="BAGONE"]');
+    await page.waitForSelector('#rr-preview:has-text("93.6瓦时")');
+    await page.setViewportSize({width:390,height:844});
+    await page.fill('#rr-search','登机');
+    await page.click('[data-item="airline_missing"]');
+    await page.click('[data-item="airline"]');
+    await shot('reply-mobile');
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    assert.deepEqual(errors,[]);
+    assert.ok(writes.every(([url])=>['/v1/login','/v1/qa/rules'].includes(url)));
+    console.log('PASS: old inbox to rule editor, product isolation, custom, mute, preview, multiple targets, preset CRUD, links from catalog and studio, mobile');
+  }catch(e){
+    await shot('reply-failed');
+    console.error(errors,await page.locator('#rr-error').innerText().catch(()=>''),await page.locator('#rr-status').textContent().catch(()=>''));
+    throw e;
+  }finally{await page.close()}
+}
+const runs=suite(replyFlow,['--replies']);
+(process.argv.includes('--rules-only') ? runs : runs.then(()=>suite(reviewFlow,['--expired'])).then(()=>suite(run)).then(()=>suite(coupons,['--coupon']))).catch(err=>{console.error(err);process.exitCode=1});

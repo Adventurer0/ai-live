@@ -21,7 +21,11 @@ LEASE_MAX_AGE = 45  # 舞台超过该秒数没有心跳，视为页面失联
 ANSWER_WAIT_MAX = 200.0
 
 
-def _long_scripts(items, *, limit=128):
+class _AudioStalled(EngineError):
+    """推理仍在运行，但本地声卡已持续无法写入。"""
+
+
+def _long_scripts(items, *, limit=128, origins=None):
     """长稿按编辑器的段落顺序播，超长段落优先在语句末尾切分。"""
     grouped = {}
     for item in items:
@@ -33,7 +37,9 @@ def _long_scripts(items, *, limit=128):
         if len("，".join(paragraphs)) <= 240:
             continue
         parts = []
-        for line in paragraphs:
+        indexes = []
+        for index, line in enumerate(paragraphs):
+            start = len(parts)
             while len(line) > limit:
                 for marks in ("。！？!?；;", "，、, \n"):
                     cut = max(line.rfind(mark, 0, limit) for mark in marks) + 1
@@ -49,6 +55,9 @@ def _long_scripts(items, *, limit=128):
                 line = line[cut:].lstrip()
             if line:
                 parts.append(line)
+            indexes.extend([index] * (len(parts) - start))
+        if origins is not None:
+            origins[sku] = tuple(indexes)
         blocks[sku] = tuple(parts)
     return blocks
 
@@ -74,6 +83,7 @@ class Playout:
         self.spotlight = False
         self.shop_ready = None
         self.shelf_warning = None
+        self.audio_stalled = None
         # 连播模式：一次把当前 SKU 的整组讲解稿拼成一段提交，避免逐段 TTS 之间的停顿。
         # 设为 0/false 可退回逐段模式（评论可在段间插话）。
         self.continuous = os.environ.get("CTL_CONTINUOUS_SCRIPTS", "1").lower() not in ("0", "false", "no")
@@ -81,7 +91,8 @@ class Playout:
         self.last_error = ""
         self._voice_retry = ("", 0.0)  # 只有本机语音可用时才会短暂跳过慢网络
         self._scripts = store.scripts()
-        self._segments = _long_scripts(self._scripts)
+        self._origins = {}
+        self._segments = _long_scripts(self._scripts, origins=self._origins)
         self._submit_lock = threading.RLock()  # 只保护状态切换，不在此锁内上传音频
         self._send_lock = threading.Lock()
         self._stopping = 0
@@ -253,19 +264,51 @@ class Playout:
             n = store.cancel_queued("operator_clear")
         return {"cancelled": n, **self.snapshot()}
 
-    def reload_scripts(self):
+    def script_position(self, sku, cursor):
+        indexes = self._origins.get(sku)
+        return indexes[cursor % len(indexes)] if indexes else None
+
+    def reload_scripts(self, *, edited_line=None):
         with self._submit_lock:
             previous = self._segments
+            previous_scripts = self._scripts
+            old_origins = self._origins
             with store.read_snapshot():
                 self._scripts = store.scripts()
                 active = store.room_card(self.room_id).get("sku")
                 version = store.catalog_version()
-            self._segments = _long_scripts(self._scripts)
+                cursor = store.script_index()
+            origins = {}
+            self._segments = _long_scripts(self._scripts, origins=origins)
+            self._origins = origins
             same_parts = self._segments.get(active) == previous.get(active)
+            pending = self._auto_pending or {}
+            if (edited_line is not None and active in old_origins and active in origins
+                    and old_origins[active][-1] == origins[active][-1]):
+                # 同一段可能拆成多句。前面的段落变长也不能移走当前进度。
+                old, new = old_origins[active], origins[active]
+                def remap(pos):
+                    index = old[pos % len(old)]
+                    offset = 0 if index == edited_line else pos % len(old) - old.index(index)
+                    return new.index(index) + offset
+                store.script_index_set(remap(cursor))
+                if pending.get("segment") == active:
+                    pos = pending["pos"]
+                    pending["pos"] = remap(pos)
+                    # 已开口的段落改稿后，不拼接两版后半句，直接接下一段。
+                    if old[pos] == edited_line:
+                        pending["next"] = new.index((edited_line + 1) % (new[-1] + 1))
+                    else:
+                        pending["next"] = remap(pending["next"])
+                same_parts = True
             if not same_parts:
                 store.script_index_set(0)
-            pending = self._auto_pending or {}
-            if (same_parts and active and pending.get("segment") == active
+            # 短稿逐段播时没有 segment 字段。回收其他商品也要保留本段的结束回执。
+            same_short = (pending and not pending.get("segment") and
+                          (edited_line is not None or
+                           [x for x in previous_scripts if x["sku"] == active] ==
+                           [x for x in self._scripts if x["sku"] == active]))
+            if (same_parts and active and (pending.get("segment") == active or same_short)
                     and (self.current or {}).get("id") == pending["id"]):
                 # 导入另一件商品时，已经开口的原稿保持游标，避免这一段从头再来。
                 # 只保留播放进度，排队中的回答仍需通过资料版本校验。
@@ -518,6 +561,7 @@ class Playout:
                 "current": self.current, "last_error": self.last_error,
                 "preparing_answers": self._preparing_answers,
                 "resume_after_answer": self._resume_loop_after_answer,
+                "spotlight": self.spotlight,
                 "continuous": self.continuous, "scripts": len(self._scripts),
                 "prefetch_alive": self._prefetch.is_alive(),
                 "voice_locked": self.voice_locked, "last_voice": dict(self.last_voice),
@@ -558,7 +602,12 @@ class Playout:
             return False, "card_not_confirmed"
         if card.get("confirmation_kind") == "assistant" and not (self.shop_ready and self.shop_ready(card)):
             return False, "shop_not_verified"
-        if (utt["kind"] in ("script", "script_batch") and self.shelf_warning
+        if utt["kind"] == "direct":
+            if utt.get("run_epoch") != st["run_epoch"] or utt.get("sku") != card["sku"]:
+                return False, "direct_context_changed"
+            if self.spotlight:
+                return False, "spot_active"
+        if (utt["kind"] in ("script", "script_batch", "direct") and self.shelf_warning
                 and self.shelf_warning(card.get("sku"))):
             return False, "shelf_mismatch"
         if utt["kind"] == "spot":
@@ -599,6 +648,7 @@ class Playout:
                 self.resume_script()
             return store.claim_utterance()
 
+    @store.worker_reads()
     def _run(self):
         while not self._stop.is_set():
             try:
@@ -643,6 +693,7 @@ class Playout:
         # 句号会让 Edge TTS 在段间停顿约 0.6~0.7 秒；逗号通常只有 0.3~0.4 秒。
         return "，".join(parts) + "。"
 
+    @store.worker_reads()
     def _prefetch_loop(self):
         """提前排队下一整组，让引擎在当前组还没播完时就把下一组 TTS 合成好。"""
         while not self._prefetch_stop.is_set():
@@ -704,7 +755,7 @@ class Playout:
                 return
             card = store.room_card(self.room_id)
             stage = store.stage_get()
-            if (not self._card_ready(card) or not store.script_ready(card["sku"], self.mode)
+            if (not self._can_fill(card)
                     or not stage.get("sessionid") or stage.get("state") != "live"):
                 return
             if card["sku"] in self._segments and self.loop and not self.current:
@@ -746,6 +797,43 @@ class Playout:
             self._next_wav = None
             self.last_error = f"preload: {exc}"
         return None, None
+
+    def enqueue_direct(self, text, context, *, immediate, max_pending):
+        """操作员原话只经过当前音色合成。合成前后都核对现场，失败时不打断。"""
+        def check():
+            valid, reason = self.gate(dict(kind="direct", **context))
+            if self.paused or self._stopping or self._stop.is_set():
+                return "排播已暂停或停止，请先检查总控状态"
+            if not valid:
+                return {"shelf_mismatch": "请先核对商品链接和报价",
+                        "spot_active": "正在点播商品，请结束后再试",
+                        "switch_pending": "正在切换商品，请稍后再试"}.get(
+                            reason, "舞台、商品或排播状态已变化，请检查后重试")
+
+        with self._submit_lock:
+            if issue := check():
+                return 409, {"error": issue}
+            if store.pending_count() >= max_pending:
+                raise BufferError("待播队列已满，请稍后再试")
+            voice, epoch = self.voice, self._voice_epoch
+        self._voice_source.name = "edge"
+        audio, duration = self._answer_audio(text)
+        with self._send_lock, self._submit_lock:
+            if issue := check():
+                return 409, {"error": issue}
+            if (voice, epoch) != (self.voice, self._voice_epoch):
+                return 409, {"error": "音色已变更，请重新提交"}
+            if audio is None and (self._external_locked() or getattr(self.engine, "mode", "") == "audio"):
+                return 503, {"error": "当前音色暂时无法合成，未打断讲解"}
+            row = store.utterance_add("direct", text, **context, priority=12, expires_seconds=240,
+                                      actor="operator", max_pending=max_pending)
+            if not row:
+                return 409, {"error": "排播状态已变化，请重新提交"}
+            self._prepared[row["id"]] = (voice, audio, duration, self._voice_source.name, epoch)
+            # 只打断循环稿，保留正在回答的弹幕、其他人工播报和之前的循环开关。
+            accepted = self.break_in_for_answer(soft=not immediate)
+            self._wake.set()
+            return 202, {"ok": True, "id": row["id"], "wait": not immediate or not accepted}
 
     def enqueue_ready(self, enqueue, text, run_epoch):
         """合成期间继续讲解。只有有效回答入队后才打断，避免等模型、合成时冷场。"""
@@ -902,7 +990,7 @@ class Playout:
                 pass  # 引擎未提供会话列表时以 /is_speaking 为准
             # 回答/转人工要等讲解句自然说完（软插播）；连播一组最长可到 180 秒，
             # 用短上限会把它判成 engine_busy 丢掉。讲解句自身仍用短上限防止卡死。
-            wait_cap = ANSWER_WAIT_MAX if utt["kind"] in ("answer", "handoff") else 10.0
+            wait_cap = ANSWER_WAIT_MAX if utt["kind"] in ("answer", "handoff", "direct") else 10.0
             if not self._wait_idle(sid, max_wait=wait_cap):
                 store.utterance_state(utt["id"], "canceled", "engine_busy" if not self.estop else "estop")
                 store.audit("utterance.canceled", "system", f"{utt['id'][:8]} engine_busy")
@@ -1047,19 +1135,26 @@ class Playout:
                 if self._interrupted.is_set():
                     return
                 self.current = None
-                store.utterance_state(utt["id"], "unknown", f"engine:{e}")
+                stalled = isinstance(e, _AudioStalled)
+                store.utterance_state(utt["id"], "unknown", "audio_stalled" if stalled else f"engine:{e}")
                 self.last_error = str(e)
-                self._hold("engine_lost")
+                self._hold("audio_stalled" if stalled else "engine_lost")
         finally:
             with self._submit_lock:
                 self.current = None
+
+    def _poll_output(self, sid):
+        speaking = self.engine.speaking(sid)
+        if self.audio_stalled and self.audio_stalled():
+            raise _AudioStalled("声卡连续 3 秒未能写入，已停止排播并保留讲稿进度。请检查 Windows 输出设备。")
+        return speaking
 
     def _wait_speaking(self, sid, start_timeout):
         deadline = time.time() + start_timeout
         while not self._interrupted.is_set() and time.time() < deadline:
             if self._sync().get("estop"):
                 return False
-            if self.engine.speaking(sid):
+            if self._poll_output(sid):
                 return True
             self._interrupted.wait(0.1)
         return False
@@ -1071,7 +1166,7 @@ class Playout:
         while not self._interrupted.is_set() and time.time() < deadline:
             if self._sync().get("estop"):
                 return False
-            if self.engine.speaking(sid):
+            if self._poll_output(sid):
                 quiet = 0
             else:
                 quiet += 1

@@ -22,12 +22,12 @@ SOURCE = (
     "controller/docs/首次使用.txt", "controller/docs/独立工作台.txt", "controller/docs/商品点播与背景.txt",
     "controller/README.md", "controller/docs/桌面工作台.md", "controller/docs/修复与复验-20261220.md", "controller/state/catalog.json",
     *("controller/ctl/" + n + ".py" for n in
-      "__init__ audio_output avatars collector danmaku dashboard desktop edge_tts engine headless installed interaction links live_http llm main playout qa realtime scenery script_import shop_bridge showcase store tts web".split()),
-    *("controller/static/" + n for n in "control.html control.js dashboard.js workspace.js importer.js showcase.js stage.html style.css".split()),
+      "__init__ audio_output avatars collector danmaku dashboard desktop edge_tts engine headless installed interaction links live_http llm main model_settings playout qa realtime reply_rules rulebook scenery script_import shop_bridge showcase store tts web".split()),
+    *("controller/static/" + n for n in "control.html control.js dashboard.js workspace.js importer.js showcase.js replies.js avatar_jobs.js stage.html style.css".split()),
     *("controller/tools/" + n for n in
       "av_sync.py build_desktop.py build_installer.py build_release.py prepare_runtime.py gec.py install_engine_patch.py install_shortcuts.ps1 offline_voice.ps1 synth2.mjs".split()),
     *("controller/tests/" + n for n in
-      "ChannelMessagesTest.cs ShopControlsTest.cs test_audio_output.py test_av_sync.py test_channels.py test_break_in.py test_controller.py test_dashboard.py test_desktop.py test_headless.py test_installed.py test_live_repairs.py test_release.py test_script_import.py test_showcase.py run_offline.py measure_break_in.py ui_dashboard.cjs ui_workspace.cjs ui_import.cjs ui_showcase.cjs".split()),
+      "ChannelMessagesTest.cs ShopControlsTest.cs test_audio_output.py test_av_sync.py test_avatar_jobs.py test_channels.py test_break_in.py test_controller.py test_dashboard.py test_desktop.py test_headless.py test_installed.py test_live_repairs.py test_release.py test_reply_rules.py test_script_import.py test_showcase.py test_settings_and_polling.py run_offline.py bench_idle.py measure_break_in.py ui_dashboard.cjs ui_workspace.cjs ui_import.cjs ui_showcase.cjs".split()),
 )
 # 只从发行版目录取依赖和静态资产，不收录旧后台 data、用户视频或历史备份。
 RUNTIME = ("tools/LocalEngine.exe", LIVE + "/app.exe", LIVE + "/models/wav2lip.pth", LEGACY + "/main.exe")

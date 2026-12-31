@@ -47,16 +47,23 @@ _reader = ContextVar("store_reader", default=None)
 
 
 @contextmanager
-def read_snapshot():
-    """同一个请求的多次 q/q1 共用一个只读事务，不持有写锁或跨线程复用连接。"""
+def worker_reads():
+    """给单个后台线程复用只读连接。每次查询仍读最新提交，不跨轮询持有事务。"""
     with closing(connect()) as conn:
         conn.execute("PRAGMA query_only=ON")
-        conn.execute("BEGIN")
         token = _reader.set(conn)
         try:
             yield
         finally:
             _reader.reset(token)
+
+
+@contextmanager
+def read_snapshot():
+    """同一个请求的多次 q/q1 共用一个只读事务，不持有写锁或跨线程复用连接。"""
+    with worker_reads():
+        _reader.get().execute("BEGIN")
+        yield
 
 
 def q(sql, args=()):
@@ -82,7 +89,8 @@ def tx(fn):
             conn.execute("COMMIT")
             return value
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
@@ -223,6 +231,8 @@ def init():
             _add_column(conn, "utterance", "run_epoch", "INTEGER")
             _add_column(conn, "utterance", "room_id", "TEXT")
             _add_column(conn, "inbox", "answer_provider", "TEXT")
+            _add_column(conn, "inbox", "rule_key", "TEXT")
+            _add_column(conn, "inbox", "rule_sku", "TEXT")
             _add_column(conn, "inbox", "model_ms", "INTEGER")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_switch_request "
                          "ON switch(room_id, request_id) WHERE request_id <> ''")
@@ -230,6 +240,9 @@ def init():
             conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_state ON inbox(state)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_utterance_pending ON utterance(priority DESC, created_at) "
                          "WHERE state IN ('queued','dispatching')")
+            # SQLite 不会把 state='queued' 自动等价到上面的 IN 部分索引。
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_utterance_ready ON utterance(priority DESC, created_at) "
+                         "WHERE state='queued'")
             conn.execute("INSERT OR IGNORE INTO stage(id,sessionid,session_epoch,state,voice_id,lease_id,updated_at) "
                          "VALUES(1,NULL,0,'stopped',NULL,'',?)", (iso(),))
             if not conn.execute("SELECT 1 FROM meta WHERE key='catalog_version'").fetchone():
@@ -299,7 +312,7 @@ def recover_playout():
 
 
 def products():
-    rows = [dict(r) for r in q("SELECT * FROM product ORDER BY sku")]
+    rows = [dict(r) for r in q("SELECT * FROM product WHERE status<>'deleted' ORDER BY sku")]
     for r in rows:
         try:
             aliases = json.loads(r.get("aliases") or "[]")
@@ -307,6 +320,75 @@ def products():
             aliases = []
         r["aliases"] = [str(a) for a in aliases if str(a).strip()]
     return rows
+
+
+def deleted_products():
+    return [dict(r) for r in q("SELECT sku,name,updated_at AS deleted_at FROM product "
+                               "WHERE status='deleted' ORDER BY updated_at DESC,sku")]
+
+
+def recycle_product(sku, version, *, restore=False):
+    """本地回收。保留主档、资料及历史编号，隔离讲稿和导入记录，恢复时沿用原有效期。"""
+    def commit(conn):
+        def read(key, default=None):
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+            return json.loads(row["value"]) if row else default
+
+        def write(key, value):
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                         (key, json.dumps(value, ensure_ascii=False)))
+
+        if type(version) is not int or read("catalog_version") != version:
+            raise ValueError("商品列表已更新，请刷新后重试")
+        product = conn.execute("SELECT name,status FROM product WHERE sku=?", (sku,)).fetchone()
+        if not product or (product["status"] == "deleted") != restore:
+            raise ValueError("商品不存在或状态已改变，请刷新列表")
+        if conn.execute("SELECT 1 FROM room_card WHERE sku=?", (sku,)).fetchone():
+            raise ValueError("这是当前商品，请先在「商品切换」切换到其他商品")
+        marks = ",".join("?" * len(SWITCH_BLOCKING))
+        if conn.execute(f"SELECT 1 FROM switch WHERE state IN ({marks}) AND "
+                        "? IN (from_sku,to_sku,desired_sku,confirmed_sku)", (*SWITCH_BLOCKING, sku)).fetchone():
+            raise ValueError("商品正在切换，请先完成商品卡核对")
+        if conn.execute("SELECT 1 FROM utterance WHERE sku=? AND state IN ('queued','dispatching','playing')",
+                        (sku,)).fetchone():
+            raise ValueError("该商品还有待播或正在播报的内容，请播完后再操作")
+        shop = read("showcase", {})
+        numbers = [str(link["number"]) for link in shop.get("links", []) if link["sku"] == sku]
+        if numbers:
+            raise ValueError("请先在「商品切换」解除 " + "、".join(numbers) + " 号链接的绑定并保存")
+
+        key = "product_trash:" + sku
+        related = ("script_review:" + sku, "script_import:" + sku)
+        scripts = read("scripts", [])
+        if restore:
+            saved = read(key)
+            if not saved or saved.get("status") not in ("draft", "active", "test"):
+                raise ValueError("缺少可恢复的商品记录")
+            status = saved["status"]
+            scripts.extend(saved["scripts"])
+            for name in related:
+                if saved.get(name) is not None:
+                    write(name, saved[name])
+            conn.execute("DELETE FROM meta WHERE key=?", (key,))
+        else:
+            status = "deleted"
+            write(key, {"status": product["status"], "scripts": [s for s in scripts if s["sku"] == sku],
+                        **{name: read(name) for name in related}})
+            scripts = [s for s in scripts if s["sku"] != sku]
+            conn.execute("DELETE FROM meta WHERE key IN (?,?)", related)
+        write("scripts", scripts)
+        conn.execute("UPDATE product SET status=?,updated_at=? WHERE sku=?", (status, iso(), sku))
+        write("catalog_version", version + 1)
+        # 未关联这件商品的已核对绑定继续使用，不替失效的旧绑定补签。
+        if shop.get("revision") and shop.get("catalog_version") == version:
+            shop.update(revision=shop["revision"] + 1, catalog_version=version + 1)
+            write("showcase", shop)
+        conn.execute("INSERT INTO audit(at,actor,action,detail) VALUES(?,?,?,?)",
+                     (iso(), "operator", "product.restore" if restore else "product.delete",
+                      f"{sku} {product['name']}"))
+        return {"ok": True, "sku": sku, "version": version + 1,
+                "note": product["name"] + (" 已恢复" if restore else " 已移入回收站")}
+    return tx(commit)
 
 
 def upsert_product(sku, name, aliases=None, status="draft", actor="operator", *, _conn=None):
@@ -326,10 +408,14 @@ def upsert_product(sku, name, aliases=None, status="draft", actor="operator", *,
         return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value)).casefold()
 
     def _run(conn):
+        if conn.execute("SELECT 1 FROM product WHERE sku=? AND status='deleted'", (sku,)).fetchone():
+            raise ValueError("该编号在回收站中，请先恢复商品或更换编号")
         own = {key(alias) for alias in [sku] + aliases}
-        for row in conn.execute("SELECT sku, aliases FROM product WHERE sku<>?", (sku,)):
+        for row in conn.execute("SELECT sku, aliases,status FROM product WHERE sku<>?", (sku,)):
             others = [row["sku"]] + json.loads(row["aliases"] or "[]")
             if any(key(alias) in own for alias in others):
+                if row["status"] == "deleted":
+                    raise ValueError(f"回收站中的 {row['sku']} 保留了该编号或别名，请先恢复或换一个")
                 raise ValueError(f"型号或别名已由 {row['sku']} 使用，无法唯一识别")
 
         conn.execute("""INSERT INTO product(sku,name,aliases,status,updated_at) VALUES(?,?,?,?,?)
@@ -389,6 +475,7 @@ DEFAULT_CONFIG = {
         "api_key": "",
         "model": "",
         "mode": "assist",
+        "thinking": "auto",
         "temperature": 0.4,
         "system_prompt": "",
     },
@@ -399,6 +486,7 @@ DEFAULT_CONFIG = {
         "model": "",
         "voice": "",
         "format": "wav",
+        "pcm_rate": 24000,
     },
     "danmaku": {
         "enabled": False,
@@ -458,14 +546,15 @@ def config_update(patch, actor="operator"):
     return merged
 
 
-def facts(sku):
-    rows = q("SELECT * FROM fact WHERE sku=? AND status='approved' ORDER BY field", (sku,))
+def facts(sku, *, include_expired=False):
+    rows = q("SELECT * FROM fact WHERE sku=? AND status='approved' AND EXISTS "
+             "(SELECT 1 FROM product WHERE sku=fact.sku AND status<>'deleted') ORDER BY field", (sku,))
     t = today()
     out = []
     for r in rows:
         if r["valid_from"] and r["valid_from"] > t:
             continue
-        if r["valid_to"] and r["valid_to"] < t:
+        if not include_expired and r["valid_to"] and r["valid_to"] < t:
             continue
         out.append(dict(r))
     return out
@@ -552,7 +641,7 @@ def set_field(sku, field, value, unit="", condition="", source_quote="", speakab
         raise ValueError("生效日期不能晚于失效日期")
     is_test = 1 if ("【测试" in str(source_quote) or str(status) == "test") else 0
     def _run(conn):
-        if not conn.execute("SELECT 1 FROM product WHERE sku=?", (sku,)).fetchone():
+        if not conn.execute("SELECT 1 FROM product WHERE sku=? AND status<>'deleted'", (sku,)).fetchone():
             raise ValueError("未知商品型号")
         conn.execute("""INSERT INTO fact(sku,field,value,unit,condition,source_quote,speakable,valid_from,valid_to,status,verified_by,verified_at,is_test)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -659,14 +748,14 @@ def inbox_mark(row_id, state, reason="", sku=None, field=None, utterance_id=None
     tx(_run)
 
 
-def inbox_provider(row_id, provider, model_ms=None):
-    tx(lambda conn: conn.execute("UPDATE inbox SET answer_provider=?,model_ms=? WHERE id=?",
-                                 (provider, model_ms, row_id)))
+def inbox_provider(row_id, provider, model_ms=None, rule_key=None, rule_sku=None):
+    tx(lambda conn: conn.execute("UPDATE inbox SET answer_provider=?,model_ms=?,rule_key=?,rule_sku=? WHERE id=?",
+                                 (provider, model_ms, rule_key, rule_sku, row_id)))
 
 
 def inbox_recent(limit=30):
     rows = q("SELECT i.id,i.source,i.room_id,i.event_id,i.text,i.state,i.reason,i.sku,i.field,"
-             "i.received_at AS created_at,i.occurred_at,i.utterance_id,i.answer_provider,i.model_ms,"
+             "i.received_at AS created_at,i.occurred_at,i.utterance_id,i.answer_provider,i.model_ms,i.rule_key,i.rule_sku,"
              "u.text AS reply_text,u.state AS playback_state,u.reason AS playback_reason,u.spoke_at AS spoke_at FROM inbox i "
              "LEFT JOIN utterance u ON u.id=i.utterance_id ORDER BY i.id DESC LIMIT ?", (int(limit),))
     return [dict(r) for r in rows]
@@ -690,7 +779,7 @@ def utterance_add(kind, text, sku=None, card_epoch=None, catalog_version=None, p
     def _run(conn):
         # 生成回答期间若发生急停/安全保持/恢复，不能把旧回答塞进新的运行周期。
         # 与 INSERT 处于同一写事务，急停要么阻止入队，要么清掉已入队的回答。
-        if kind in ("answer", "handoff", "spot") and run_epoch is not None:
+        if kind in ("answer", "handoff", "spot", "direct") and run_epoch is not None:
             saved = conn.execute("SELECT value FROM meta WHERE key='run_epoch'").fetchone()
             if saved and int(saved["value"]) != run_epoch:
                 return False
@@ -720,8 +809,11 @@ def claim_utterance(answers_only=False):
     同一秒可能涌入多条弹幕，created_at 只到秒级会并列；再按 rowid 兜底，
     保证「多观众同时提问」严格按到达顺序播放，不会因排序不稳定而乱序。
     """
+    kinds = " AND kind IN ('answer','handoff','spot','direct')" if answers_only else ""
+    # 空队列不抢写锁。有内容时仍在写事务中重新选取最高优先级，防止重复领取。
+    if _reader.get() is not None and not q1("SELECT 1 FROM utterance WHERE state='queued'" + kinds + " LIMIT 1"):
+        return None
     def _run(conn):
-        kinds = " AND kind IN ('answer','handoff','spot')" if answers_only else ""
         row = conn.execute("SELECT * FROM utterance WHERE state='queued'" + kinds +
                            " ORDER BY priority DESC, created_at, rowid LIMIT 1").fetchone()
         if not row:
@@ -884,7 +976,24 @@ def script_review(sku):
     if not row:
         return None
     saved = json.loads(row["value"])
+    if saved.get("permanent") is True:
+        # 价格、保修等单独到期。日期提醒不参与循环稿的排播判定。
+        return {**saved, "valid": True}
     return {**saved, "valid": saved["until"] >= today()}
+
+
+def script_fact_notice(review):
+    if not review or not review.get("permanent"):
+        return ""
+    day = today()
+    dates = review.get("fact_dates", {})
+    labels = {"price": "价格", "warranty": "保修", "repair": "维修", "returns": "退换"}
+    messages = []
+    for expired, suffix in ((True, "已过期"), (False, "今天到期")):
+        fields = [labels.get(k, k) for k, end in dates.items() if (end < day if expired else end == day)]
+        if fields:
+            messages.append("、".join(fields) + "资料" + suffix)
+    return "，".join(messages)
 
 
 def script_ready(sku, mode):
@@ -893,7 +1002,7 @@ def script_ready(sku, mode):
     return bool((script_review(sku) or {}).get("valid"))
 
 
-def set_scripts(items, actor="operator", *, sku_only="", approved_until="", expected_version=None, _conn=None):
+def set_scripts(items, actor="operator", *, sku_only="", approved_until="", permanent=False, expected_version=None, _conn=None):
     """替换讲稿。单品保存保留其他 SKU，核对信息随稿件或商品依据变更而失效。"""
     if not isinstance(items, list):
         raise ValueError("scripts 必须是列表")
@@ -906,6 +1015,10 @@ def set_scripts(items, actor="operator", *, sku_only="", approved_until="", expe
         clean.append({"sku": sku, "text": text})
     if not clean:
         raise ValueError("讲解稿不能为空")
+    if type(permanent) is not bool or (permanent and approved_until):
+        raise ValueError("请选择长期有效或指定日期，不能同时使用。")
+    if permanent and (not sku_only or type(expected_version) is not int):
+        raise ValueError("长期有效需要指定商品和当前资料版本。")
     if approved_until:
         _check_day("核对有效期", approved_until)
         if not sku_only or approved_until < today() or expected_version is None:
@@ -915,29 +1028,40 @@ def set_scripts(items, actor="operator", *, sku_only="", approved_until="", expe
         version = int(conn.execute("SELECT value FROM meta WHERE key='catalog_version'").fetchone()["value"])
         if expected_version is not None and int(expected_version) != version:
             raise ValueError("商品资料或讲稿已更新，请刷新核实后再保存")
+        deleted = {r["sku"] for r in conn.execute("SELECT sku FROM product WHERE status='deleted'")}
+        if any(item["sku"] in deleted for item in clean):
+            raise ValueError("该商品在回收站中，请恢复后再编辑")
         if sku_only:
             previous = conn.execute("SELECT value FROM meta WHERE key='scripts'").fetchone()
-            all_items = [x for x in (json.loads(previous["value"]) if previous else []) if x.get("sku") != sku_only] + clean
+            original = json.loads(previous["value"]) if previous else []
+            same_text = [x["text"] for x in original if x.get("sku") == sku_only] == [x["text"] for x in clean]
+            all_items = original if same_text else [x for x in original if x.get("sku") != sku_only] + clean
             conn.execute("DELETE FROM meta WHERE key=?", ("script_review:" + sku_only,))
         else:
             all_items = clean
             conn.execute("DELETE FROM meta WHERE key GLOB 'script_review:*'")
-        if approved_until:
+        if approved_until or permanent:
             if not conn.execute("SELECT 1 FROM product WHERE sku=? AND status='active'", (sku_only,)).fetchone():
                 raise ValueError("核对正式讲稿前，请先启用已核实的商品")
             row = conn.execute("SELECT MIN(valid_to) AS end FROM fact WHERE sku=? AND status='approved' "
                                "AND speakable=1 AND is_test=0 AND valid_to>=?", (sku_only, today())).fetchone()
-            if row["end"] and approved_until > row["end"]:
+            if not permanent and row["end"] and approved_until > row["end"]:
                 raise ValueError(f"讲稿核对日期不能超过商品资料有效期 {row['end']}")
             review = {"version": version + 1, "by": actor, "at": iso(), "until": approved_until}
+            if permanent:
+                dated = conn.execute("SELECT field,valid_to FROM fact WHERE sku=? AND status='approved' "
+                                     "AND speakable=1 AND is_test=0 AND valid_to<>'' ORDER BY field", (sku_only,))
+                review.update(permanent=True, fact_dates={r["field"]:r["valid_to"] for r in dated})
             conn.execute("INSERT INTO meta(key,value) VALUES(?,?)", ("script_review:" + sku_only, json.dumps(review)))
         conn.execute("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='catalog_version'")
         conn.execute("UPDATE utterance SET state='canceled',reason='scripts_changed' "
                      "WHERE kind IN ('script','script_batch') AND state IN ('queued','dispatching')")
-        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('scripts',?)",
-                     (json.dumps(all_items, ensure_ascii=False),))
+        if not sku_only or not same_text:
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('scripts',?)",
+                         (json.dumps(all_items, ensure_ascii=False),))
         conn.execute("INSERT INTO audit(at,actor,action,detail) VALUES(?,?,?,?)",
-                     (iso(), actor, "scripts.update", f"{sku_only or '全部'} {len(clean)} 条 核对至 {approved_until or '未核对'}"))
+                     (iso(), actor, "scripts.update", f"{sku_only or '全部'} {len(clean)} 条 " +
+                      ("长期有效" if permanent else f"核对至 {approved_until or '未核对'}")))
         return len(all_items)
     return _run(_conn) if _conn is not None else tx(_run)
 
@@ -1155,7 +1279,7 @@ def audit_tail(limit=30):
 def stats(queue=None):
     return {
         "catalog_version": catalog_version(),
-        "products": q1("SELECT COUNT(*) AS n FROM product")["n"],
+        "products": q1("SELECT COUNT(*) AS n FROM product WHERE status<>'deleted'")["n"],
         "inbox": comment_counts(),
         "queue": len(queue if queue is not None else queue_snapshot()),
         "loop": loop_flag(),

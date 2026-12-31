@@ -104,6 +104,101 @@ class LiveRepairTest(unittest.TestCase):
         web._set_scripts({"sku": "A09", "texts": texts})
         return texts
 
+    def _direct(self, **changes):
+        payload = dict(text="这句话请原样说，三号链接呢？", timing="now", room_id="rehearsal",
+                       sku="A09", card_epoch=1, session_epoch=1, catalog_version=store.catalog_version(),
+                       run_epoch=store.run_state()["run_epoch"])
+        return web.ROUTES_POST["/v1/playout/say"]({**payload, **changes})
+
+    def test_direct_uses_exact_operator_text_and_resumes_after_started_segment(self):
+        texts = self._long_script()
+        store.script_index_set(2)
+        p = self.p
+        p._auto_fill()
+        row = p._claim_next()
+        def interrupt(*args, **kwargs):
+            self.assertEqual(self._direct()[0], 202)
+            return True
+        p._wait_quiet.side_effect = interrupt
+        with patch.object(p, "_answer_audio", return_value=(b"speech", 1)):
+            p._play(row)
+        self.assertEqual(store.get_utterance(row["id"])["reason"], "break_in")
+        p._wait_quiet.side_effect = None
+        direct = p._claim_next()
+        self.assertEqual(direct["kind"], "direct")
+        p._play(direct)
+        self.engine.speak_audio.assert_called_with("0", b"speech", text="这句话请原样说，三号链接呢？")
+        self.assertEqual(store.get_utterance(direct["id"])["state"], "played")
+        self.assertFalse(store.inbox_recent(1))
+        self.assertIsNone(p._claim_next())
+        self.assertTrue(p.loop)
+        p._auto_fill()
+        self.assertEqual(p._claim_next()["text"], texts[3])
+
+    def test_direct_wait_and_loop_off_do_not_interrupt_or_enable_loop(self):
+        uid = self._current_script()
+        with patch.object(self.p, "_answer_audio", return_value=(b"speech", 1)):
+            code, result = self._direct(timing="after")
+            self.assertEqual(code, 202)
+            self.assertTrue(result["wait"])
+            self.assertEqual(store.get_utterance(uid)["state"], "playing")
+            self.engine.interrupt.assert_not_called()
+            self.p.current = None
+            self.p.set_loop(False)
+            self.assertEqual(self._direct(text="再说一句")[0], 202)
+        for text in ("这句话请原样说，三号链接呢？", "再说一句"):
+            item = self.p._claim_next()
+            self.assertEqual(item["text"], text)
+            self.p._play(item)
+        self.assertIsNone(self.p._claim_next())
+        self.assertFalse(self.p.loop)
+
+    def test_direct_rechecks_stage_product_audio_pause_and_clear(self):
+        uid = self._current_script()
+        with patch.object(self.p, "_answer_audio", return_value=(None, None)) as make:
+            for args in (dict(text=" "), dict(text="字"*301), dict(timing="invalid"), dict(run_epoch=None)):
+                with self.assertRaises(ValueError):
+                    self._direct(**args)
+            for args in (dict(card_epoch=2), dict(sku="A11"), dict(session_epoch=2), dict(catalog_version=0)):
+                self.assertEqual(self._direct(**args)[0], 409)
+            self.p.pause()
+            self.assertEqual(self._direct()[0], 409)
+            make.assert_not_called()
+            self.p.resume()
+            self.engine.mode = "audio"
+            self.assertEqual(self._direct()[0], 503)
+            def cleared(text):
+                self.p.clear_queue()
+                return b"late", 1
+            make.side_effect = cleared
+            self.assertEqual(self._direct()[0], 409)
+        self.assertEqual(store.get_utterance(uid)["state"], "playing")
+        self.assertFalse(store.queue_snapshot())
+        self.assertFalse(self.p._prepared)
+
+    def test_live_edit_while_playing_remaps_long_paragraphs_and_reloads_next(self):
+        texts = self._long_script()
+        p = self.p
+        store.script_index_set(2)
+        p._auto_fill()
+        row = p._claim_next()
+        self.assertEqual(row["text"], texts[2])
+        def edit(*args, **kwargs):
+            for index, text in [(0, "前文有调整。" * 42), (3, "新结尾，直接接上。")]:
+                data = dict(sku="A09", card_epoch=1, index=index, text=text, expected_version=store.catalog_version())
+                self.assertEqual(web.ROUTES_POST["/v1/catalog/scripts/line"](data)[0], 200)
+                self.assertEqual(p.script_position("A09", store.script_index()), 2)
+                with self.assertRaisesRegex(ValueError, "已有更新"):
+                    web._edit_script_line(data)
+            return True
+        p._wait_quiet.side_effect = edit
+        p._play(row)
+        self.assertTrue(p.loop)
+        self.assertEqual(store.get_utterance(row["id"])["state"], "played")
+        self.assertEqual(p.script_position("A09", store.script_index()), 3)
+        p._auto_fill()
+        self.assertEqual(p._claim_next()["text"], "新结尾，直接接上。")
+
     def test_long_script_preloads_next_segment_and_wraps_once(self):
         texts = self._long_script()
         p = self.p
@@ -129,6 +224,39 @@ class LiveRepairTest(unittest.TestCase):
         self.assertEqual([c.args[1] for c in self.engine.speak_audio.call_args_list],
                          [b"first"] + [b"cached"] * len(texts))
         self.engine.human.assert_not_called()
+
+    def test_failed_audio_write_stops_counter_and_requires_explicit_retry(self):
+        texts = self._long_script()
+        p = self.p
+        self.engine.mode = "audio"
+        store.script_index_set(1)
+        p._wait_speaking.side_effect = lambda *a, **kw: playout.Playout._wait_speaking(p, *a, **kw)
+        p._wait_quiet.side_effect = lambda *a, **kw: playout.Playout._wait_quiet(p, *a, **kw)
+        # 引擎正常回报空闲、说话和结束，但硬件一直写不进去。
+        self.engine.speaking.side_effect = [False, True, False] * 2
+        p.audio_stalled = Mock(side_effect=[False, True, False, False])
+        with patch.object(p, "_answer_audio", return_value=(b"pcm", 1)):
+            p._auto_fill()
+            row = p._claim_next()
+            self.assertEqual(row["text"], texts[1])
+            p._play(row)
+            self.assertEqual(store.get_utterance(row["id"])["state"], "unknown")
+            self.assertEqual(store.run_state()["hold_reason"], "audio_stalled")
+            self.assertTrue(p.safe_hold and p.paused)
+            self.assertFalse(p.loop)
+            self.assertIsNone(p.current)
+            self.assertIsNone(p._claim_next())
+            self.assertEqual(store.script_index(), 1)
+            self.engine.interrupt.assert_called_once_with("0")
+            p.resume()
+            p.set_loop(True)
+            p._auto_fill()
+            retry = p._claim_next()
+            self.assertEqual(retry["text"], row["text"])
+            p._play(retry)
+            self.assertEqual(store.get_utterance(retry["id"])["state"], "played")
+            self.assertEqual(store.script_index(), 2)
+            self.assertFalse(p.safe_hold)
 
     def test_voice_lock_matches_preview_on_cold_script_and_never_uses_windows(self):
         import subprocess
@@ -413,6 +541,22 @@ class LiveRepairTest(unittest.TestCase):
         with patch.object(edge_tts, "synthesize", side_effect=choose):
             self.p._warm_once()
         self.assertIsNone(self.p._next_wav)
+
+    def test_recycle_unrelated_sku_while_speaking_short_paragraph_advances_cursor(self):
+        self.p.continuous = False
+        self.p._auto_fill()
+        row = self.p._claim_next()
+        def remove(*args, **kw):
+            code, result = web._recycle_product(dict(sku="A11", confirmed=True,
+                                                     expected_version=store.catalog_version()))
+            self.assertEqual(code, 200)
+            return True
+        self.p._wait_quiet.side_effect = remove
+        with patch.object(self.p, "_answer_audio", return_value=(b"speech",1)):
+            self.p._play(row)
+        self.assertEqual(store.script_index(), 1)
+        self.p._auto_fill()
+        self.assertEqual(self.p._claim_next()["text"], "后段。")
 
     def test_script_edit_cancels_old_claimed_and_queued(self):
         self._warm()

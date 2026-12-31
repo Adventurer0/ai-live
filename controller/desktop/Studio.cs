@@ -62,6 +62,21 @@ namespace DigiLive {
         Process server;
         ChannelAssistant channels;
         ProductBackground background;
+        CameraPreview preview;
+        void ShowCamera() {
+            if(closing) return;
+            if(!File.Exists(Path.Combine(root,"controller","tools","ffmpeg.exe"))) {
+                MessageBox.Show(this,"工作台缺少画面读取组件 ffmpeg.exe。请检查安装目录。","DigiLive");
+                return;
+            }
+            if(preview==null || preview.IsDisposed) {
+                preview=new CameraPreview(root,Icon);
+                preview.Show();
+            } else {
+                preview.WindowState=FormWindowState.Normal;
+                preview.BringToFront();
+            }
+        }
         void SetBackground(string tag) {
             try {
                 if(background!=null && !background.Uses(tag)) {
@@ -160,6 +175,7 @@ namespace DigiLive {
             menu.Items.Add("隐藏到托盘",null,(o,e)=>HideWindow());
             assistantItem.Click+=(o,e)=>{ if(channels!=null) channels.RestoreWindow(); };
             menu.Items.Add(assistantItem);
+            menu.Items.Add("打开数字人画面（静音）",null,(o,e)=>ShowCamera());
             var pref=new ToolStripMenuItem("关闭窗口时");
             for(int i=0;i<modes.Length;i++) {
                 int idx=i;
@@ -399,6 +415,7 @@ namespace DigiLive {
             }
         }
         void Release() {
+            if(preview!=null && !preview.IsDisposed) preview.Dispose();
             closing=true; SetBackground(""); EndChannels();tray.Visible=false; tray.Dispose();
             StopChild();
             if(server!=null)server.Dispose();

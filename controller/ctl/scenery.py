@@ -15,7 +15,8 @@ import uuid
 from . import links, store
 
 WIDTH, HEIGHT, FPS = 720, 1280, 25
-# 64 字节头，后面为 BGR24。写入时序号为奇数，读者复查序号后再显示。
+# 64 字节头，后面为 BGR24。0..47 为画面握手，48..59 为声卡未完成写入时间和进程号。
+# 写入画面时序号为奇数，读者复查序号后再显示。
 OFFSET = 64
 SIZE = OFFSET + WIDTH * HEIGHT * 3
 NEUTRAL = bytes([51, 44, 36]) * WIDTH * HEIGHT
@@ -198,6 +199,16 @@ class Background:
         self.proc, self.stopped = None, False
         self.thread = threading.Thread(target=self._run, name="product-video", daemon=True)
         self.thread.start()
+
+    def audio_stalled(self, engine_pid):
+        """只接受当前托管的引擎回报。未接入该补丁的引擎保留原行为。"""
+        if not engine_pid or self.stopped:
+            return False
+        with self.lock:
+            if self.stopped:
+                return False
+            since, pid = struct.unpack_from("<QI", self.buffer, 48)
+        return pid == engine_pid and since > 0 and time.monotonic_ns() - since >= 3_000_000_000
 
     def _publish(self, frame):
         self.seq = (self.seq + 2) & 0x7fffffff or 2

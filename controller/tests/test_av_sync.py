@@ -1,13 +1,17 @@
 """虚拟摄像头与音频调度回归，不接触实际设备或引擎。"""
 from contextlib import redirect_stdout
 import io
+import os
 from pathlib import Path
+import queue
+import struct
 import sys
 import tempfile
 import threading
+import time
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
@@ -149,6 +153,81 @@ class OutputTest(unittest.TestCase):
         self.assertIs(actor.source, source)
         self.assertIsNotNone(actor._av_idle)
 
+    def test_solid_green_in_standby_speech_and_companion_window(self):
+        try:
+            import cv2
+        except ImportError:
+            self.skipTest("测试真实色键需要引擎的 OpenCV")
+        for name, base in (("model_1206", (108, 136, 103)), ("model_1207", (108, 171, 99))):
+            with self.subTest(name=name):
+                bg = np.full((1280, 720, 3), base, dtype=np.uint8)
+                bg[::2, ::2] += 5
+                bg[480:700, 290:430] = (193, 145, 120)
+                bg[700:, 260:460] = (33, 28, 37)
+                bg[800:802, 350:352] = (206, 213, 205)
+                bg[500:510, 288:290] = (85, 92, 82)
+                frames = self.frames(name)
+                idle = bg.copy()
+                idle[510, 350] = (163, 130, 104)
+                for clip in av._idle_clips(name):
+                    for index in clip:
+                        frames[index] = idle
+                actor = self.Actor(name, frames)
+                out = self.output(actor)
+                idle.setflags(write=False)
+                bg.setflags(write=False)
+                for mode in (None, 0, 1):
+                    bus = bytearray(64) if mode is not None else None
+                    if bus is not None:
+                        struct.pack_into("<I", bus, 4, mode)
+                    out._av_background.bus = bus
+                    for speaking in (True, False):
+                        actor.speaking = speaking
+                        src = bg if speaking else idle
+                        result = out.push_video_frame(frame=bg)
+                        self.assertTrue(np.all(result[32:105] == (0, 255, 0)))
+                        self.assertTrue(np.all(result[:, -22:] == (0, 255, 0)))
+                        self.assertTrue(np.array_equal(result[500:1000, 310:410], src[500:1000, 310:410]))
+                        self.assertTrue(92 < result[505, 289, 1] < 255)
+                        self.assertFalse(np.shares_memory(result, src))
+                self.assertEqual(tuple(bg[33, 33]), base)
+                self.assertFalse(out._av_background.green_broken)
+
+    def test_solid_green_bypasses_unrecognized_sources_and_preserves_composite(self):
+        frame = np.full((1280, 720, 3), (103, 132, 102), np.uint8)
+        actor = self.Actor("unknown")
+        output = self.output(actor)
+        self.assertIs(output.push_video_frame(frame), frame)
+        actor = self.Actor("model_1206", self.frames("model_1206"))
+        actor.speaking = True
+        output = self.output(actor)
+        gray = np.full_like(frame, 70)
+        self.assertIs(output.push_video_frame(gray), gray)
+        bus = output._av_background.bus = bytearray(64 + frame.nbytes)
+        struct.pack_into("<6I", bus, 0, 12, 2, 55, 100, 100, 7)
+        struct.pack_into("<Q", bus, 32, int(time.time() * 1000))
+        with patch.object(av, "_solid_green") as green, patch.object(av, "_composite", return_value=gray) as mix:
+            self.assertIs(output.push_video_frame(frame), gray)
+            self.assertIs(mix.call_args.args[0], frame)
+            green.assert_not_called()
+            self.assertEqual(struct.unpack_from("<II", bus, 24), (7, 12))
+            struct.pack_into("<I", bus, 4, 1)
+            green.return_value = frame
+            output.push_video_frame(frame)
+            green.assert_called_once()
+            self.assertIsNone(output._av_background.previous)
+
+    def test_keyer_failure_preserves_output_and_only_logs_once(self):
+        actor = self.Actor("model_1206", self.frames("model_1206"))
+        actor.speaking = True
+        out = self.output(actor)
+        frame = np.zeros((1280, 720, 3), np.uint8)
+        with patch.object(av, "_solid_green", side_effect=RuntimeError("unavailable")) as green:
+            for _ in range(3):
+                self.assertIs(out.push_video_frame(frame), frame)
+            green.assert_called_once()
+            self.assertTrue(out._av_background.green_broken)
+
     def test_rest_uses_whole_original_frames_and_nearest_pose(self):
         for name in av._REFERENCE:
             frames = self.frames(name)
@@ -212,6 +291,179 @@ class OutputTest(unittest.TestCase):
         first.push_audio_frame(data)
         self.assertTrue(first.delivered.wait(1))
         self.assertEqual(len(first.samples), 1)
+
+
+@unittest.skipIf(np is None, "引擎补丁测试需要 numpy")
+class DeviceTest(unittest.TestCase):
+    """模拟与本机引擎相同的输出接口，不打开真实设备。"""
+    def setUp(self):
+        class Output:
+            def __init__(self, device=None):
+                self.audio_output_device = device
+                self.parent = Mock()
+                self._audio_queue = self._audio_thread = self._quit_event = None
+
+            def start(self):
+                self._audio_queue = queue.Queue(maxsize=1)
+                self._quit_event = threading.Event()
+                self._audio_thread = threading.Thread(target=self._play_audio_loop, daemon=True)
+                self._audio_thread.start()
+
+            def stop(self):
+                self._quit_event.set()
+                self._audio_thread.join(1)
+
+            def push_audio_frame(self, frame, event):
+                self._audio_queue.put_nowait(frame.tobytes())
+                self.parent.notify(event)
+
+            def _play_audio_loop(self):
+                raise AssertionError("不应启动旧的阻塞消费线程")
+
+        pkg, avatars = ModuleType("streamout"), ModuleType("avatars")
+        pkg.virtualcam = ModuleType("streamout.virtualcam")
+        pkg.virtualcam.VirtualCamOutput = Output
+        avatars.wav2lip_avatar = ModuleType("avatars.wav2lip_avatar")
+        self.pa = SimpleNamespace(PyAudio=Mock(), paInt16=8)
+        self.enterContext(patch.dict(sys.modules, {
+            "streamout": pkg, "streamout.virtualcam": pkg.virtualcam,
+            "avatars": avatars, "avatars.wav2lip_avatar": avatars.wav2lip_avatar,
+            "pyaudio": self.pa,
+        }))
+        self.log = self.enterContext(patch.object(av, "_log"))
+        self.enterContext(patch.object(av, "DELAY_SEC", .01))
+        av.install()
+        self.log.reset_mock()
+        self.Output = Output
+        self.bus = bytearray(64)
+        self.signal = np.full(320, 1234, dtype=np.int16)
+
+    def output(self, device=None):
+        out = self.Output(device)
+        out._av_background.bus = self.bus
+        out.start()
+        def stop():
+            out.stop()
+            self.assertFalse(out._audio_thread.is_alive())
+        self.addCleanup(stop)
+        return out
+
+    def test_host_error_recovers_in_same_thread_on_new_default_without_replay(self):
+        failed, ready = threading.Event(), threading.Event()
+        first, second = Mock(), Mock()
+        first.get_default_output_device_info.return_value = {"index": 4}
+        second.get_default_output_device_info.return_value = {"index": 7}
+        first.open.return_value.write.side_effect = (None, OSError(-9999, "Unanticipated host error"))
+        first.open.return_value.close.side_effect = OSError("设备已移除")
+        first.terminate.side_effect = failed.set
+        self.pa.PyAudio.side_effect = (first, second)
+        out = self.output()
+        out.parent.notify.side_effect = lambda _: ready.set()
+        out.push_audio_frame(self.signal)
+        self.assertTrue(failed.wait(1))
+        self.assertTrue(out._av_voice.quiet(time.monotonic()))
+        self.assertEqual(out._av_sent, 0)
+        since, pid = struct.unpack_from("<QI", self.bus, 48)
+        self.assertEqual(pid, os.getpid())
+        self.assertGreater(since, 0)
+        time.sleep(.12)
+        out.push_audio_frame(self.signal + 1)
+        self.assertTrue(ready.wait(1))
+        self.assertTrue(out._audio_thread.is_alive())
+        self.assertTrue(out._audio_queue.empty())
+        self.assertIsNone(out._av_thread)
+        self.assertFalse(out._av_voice.quiet(time.monotonic()))
+        self.assertEqual(out._av_sent, 320)
+        self.assertEqual(struct.unpack_from("<Q", self.bus, 48)[0], 0)
+        first.open.assert_called_once_with(rate=16000, channels=1, format=8, output=True, output_device_index=4)
+        second.open.assert_called_once_with(rate=16000, channels=1, format=8, output=True, output_device_index=7)
+        self.assertEqual(first.open.return_value.write.call_args_list[0].args[0], bytes(320))
+        self.assertEqual(first.open.return_value.write.call_args_list[1].args[0], self.signal.tobytes())
+        self.assertEqual([c.args[0] for c in second.open.return_value.write.call_args_list if any(c.args[0])],
+                         [(self.signal + 1).tobytes()])
+        self.assertIn("-9999", str(self.log.call_args_list))
+        self.assertIn("已恢复", str(self.log.call_args_list))
+        out.stop()
+        second.open.return_value.close.assert_called_once()
+        second.terminate.assert_called_once()
+
+    def test_open_failure_backoff_releases_handles_and_preserves_explicit_device_zero(self):
+        manager = self.pa.PyAudio.return_value
+        manager.open.side_effect = OSError(-9996, "invalid output")
+        writer = av._DeviceWriter(0, self.bus)
+        self.addCleanup(writer.close)
+        with patch.object(av.time, "monotonic", return_value=2) as now:
+            for _ in range(5000):
+                self.assertFalse(writer.write(self.signal, lambda: True))
+            self.assertEqual(self.pa.PyAudio.call_count, 1)
+            first = writer.pending_since
+            for t in (2.11, 2.32, 2.73, 3.54, 5.15, 7.16):
+                now.return_value = t
+                self.assertFalse(writer.write(self.signal, lambda: True))
+                self.assertEqual(first, writer.pending_since)
+            self.assertEqual(manager.terminate.call_count, 7)
+            self.assertEqual(self.log.call_count, 1)
+            manager.open.side_effect = None
+            now.return_value = 9.17
+            self.assertTrue(writer.write(self.signal, lambda: True))
+            self.assertEqual(writer.failures, 0)
+            self.assertEqual(writer.pending_since, 0)
+            self.assertEqual(manager.open.call_args.kwargs["output_device_index"], 0)
+            manager.get_default_output_device_info.assert_not_called()
+
+    def test_flush_while_opening_never_writes_old_audio_and_restart_is_clean(self):
+        entered, release, ready = threading.Event(), threading.Event(), threading.Event()
+        stream = Mock()
+        def slow_open(**kw):
+            entered.set()
+            release.wait(2)
+            return stream
+        self.pa.PyAudio.return_value.open.side_effect = slow_open
+        out = self.output(2)
+        self.addCleanup(release.set)
+        out.parent.notify.side_effect = lambda _: ready.set()
+        out.push_audio_frame(self.signal)
+        self.assertTrue(entered.wait(1))
+        out._av_clear()
+        release.set()
+        out.push_audio_frame(self.signal + 2)
+        self.assertTrue(ready.wait(1))
+        self.assertEqual([c.args[0] for c in stream.write.call_args_list], [bytes(320), (self.signal + 2).tobytes()])
+        out.stop()
+        self.assertFalse(out._audio_thread.is_alive())
+        self.assertFalse(out._av_schedule.pending)
+        out.push_audio_frame(self.signal)
+        out.start()
+        ready.clear()
+        self.assertTrue(out._av_voice.quiet(time.monotonic()))
+        out.push_audio_frame(self.signal + 3)
+        self.assertTrue(ready.wait(1))
+        self.assertEqual(stream.write.call_count, 4)
+        stream.write.assert_called_with((self.signal + 3).tobytes())
+
+    def test_retry_while_paused_probes_only_silence_and_never_moves_mouth(self):
+        first, second = Mock(), Mock()
+        first.open.side_effect = OSError(-9999, "offline")
+        self.pa.PyAudio.side_effect = (first, second)
+        ready = threading.Event()
+        second.open.return_value.write.side_effect = lambda data: ready.set()
+        out = self.output(1)
+        self.assertTrue(ready.wait(2))
+        out.stop()
+        second.open.return_value.write.assert_called_once_with(bytes(320))
+        self.assertEqual(out._av_sent, 0)
+        self.assertTrue(out._av_voice.quiet(time.monotonic()))
+        out.parent.notify.assert_not_called()
+        self.assertEqual(struct.unpack_from("<Q", self.bus, 48)[0], 0)
+
+    def test_blocked_device_only_retains_recent_audio(self):
+        s = av._Schedule()
+        for i in range(10000):
+            s.discard_late(i / 50)
+            s.append(i / 50, self.signal)
+        self.assertLessEqual(len(s.pending), 15)
+        s.discard_late(201)
+        self.assertFalse(s.pending)
 
 
 class InstallerTest(unittest.TestCase):

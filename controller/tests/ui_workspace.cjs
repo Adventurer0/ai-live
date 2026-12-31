@@ -84,7 +84,7 @@ async function run(browser,options){
     await page.route('**/*',async route=>{
       const req=route.request(), url=new URL(req.url()), key=url.pathname;
       if(url.origin!=='http://127.0.0.1:8030'){errors.push('外部请求 '+url.origin);return route.abort()}
-      if(['/control.html','/static/style.css','/static/dashboard.js','/static/workspace.js','/static/importer.js','/static/showcase.js','/static/control.js'].includes(key)){
+      if(['/control.html','/static/style.css','/static/dashboard.js','/static/workspace.js','/static/importer.js','/static/showcase.js','/static/replies.js','/static/avatar_jobs.js','/static/control.js'].includes(key)){
         return route.fulfill({path:path.join(__dirname,'../static',path.basename(key))});
       }
       if(key==='/v1/avatars/thumb'){

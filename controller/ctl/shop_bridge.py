@@ -47,10 +47,10 @@ def normalize(rows):
         result[no] = {k: row[k] for k in ("number", "title", "id", "price", "active", "canStart")}
         if "priceKind" in row:
             kind, other = row["priceKind"], row.get("originalPrice", "")
-            if (kind not in ("fixed", "promotion", "from", "unknown") or not key
+            if (kind not in ("fixed", "promotion", "coupon", "pair", "from", "unknown") or not key
                     or not isinstance(other, str) or not re.fullmatch(r"(?:\d{1,9}(?:\.\d{1,2})?)?", other)
-                    or (other and (kind != "promotion" or not price or Decimal(other) <= Decimal(price)))
-                    or (kind != "unknown" and not price)):
+                    or (other and (kind not in ("promotion", "pair", "coupon") or not price or Decimal(other) <= Decimal(price)))
+                    or (kind == "pair" and not other) or (kind == "unknown") != (not price)):
                 raise CheckFailed(ERRORS["ambiguous"])
             result[no].update(priceKind=kind, originalPrice=other)
             if kind in ("from", "unknown"):
@@ -69,6 +69,29 @@ def active(rows):
     return next((n for n, r in rows.items() if r["active"]), None)
 
 
+def confirm_coupon(row, link, check):
+    """只能确认已有报价的优惠条件，不能通过核价修改报价或替换平台商品。"""
+    n = link["number"]
+    if (not row or not row["id"] or row["id"] != link.get("product_id")
+            or row.get("priceKind") not in ("pair", "unknown", "fixed", "coupon")
+            or check.get("verified") is not True
+            or any(check.get(k) != link.get(k) for k in ("number", "sku", "quote", "product_id"))):
+        raise CheckFailed(f"{n} 号商品或报价已变，请重新核对券后价")
+    fields = [check.get(k) for k in ("original", "discount", "final")]
+    if any(not isinstance(v, str) or not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,2})?", v) for v in fields):
+        raise CheckFailed(f"{n} 号金额最多保留两位小数")
+    original, discount, final = map(Decimal, fields)
+    match = links._MONEY.search(link["quote"])
+    if (not match or min(discount, final) <= 0 or original - discount != final
+            or final != Decimal(match[0].rstrip("元 "))):
+        raise CheckFailed(f"{n} 号原价减优惠券必须等于已核对的商品报价")
+    if ((row.get("originalPrice") and Decimal(row["originalPrice"]) != original)
+            or row["price"] and Decimal(row["price"]) != (original if row["priceKind"] == "fixed" else final)):
+        raise CheckFailed(f"{n} 号金额与本场货架不符，请重新读取货架")
+    return dict(original=fields[0], discount=fields[1], final=fields[2],
+                manual=row["priceKind"] in ("unknown", "fixed"))
+
+
 def mismatch(row, link):
     n = link["number"]
     if not row:
@@ -78,8 +101,17 @@ def mismatch(row, link):
         return f"{n} 号商品 ID 已变化，请重新绑定"
     if row.get("priceKind") == "from":
         return f"{n} 号为起价，请人工核对具体规格，不能按固定价点播"
+    if link.get("_coupon") and key and row.get("priceKind") in ("pair", "fixed", "unknown", "coupon"):
+        # 本场回执由 Director 附加，持久化的链接和离线清单均不包含回执。
+        try:
+            confirm_coupon(row, link, dict(link, **link["_coupon"], verified=True))
+        except CheckFailed as exc:
+            return str(exc)
+        return ""
+    if row.get("priceKind") == "pair":
+        return f"{n} 号显示两个金额，请在「链接与报价」核对券后价"
     if row.get("priceKind") == "unknown":
-        return f"{n} 号没有唯一可核实的价格，请人工核对"
+        return f"{n} 号未读到明确价格，请在「链接与报价」核对券后价或重新读取货架"
     if row["price"]:
         match = links._MONEY.search(link["quote"])
         if not match or Decimal(match[0].rstrip("元 ")) != Decimal(row["price"]):
@@ -96,6 +128,8 @@ def check_map(rows, bindings):
         row = rows.get(no)
         if issue := mismatch(row, link):
             raise CheckFailed(issue)
+        if row.get("priceKind") == "unknown" or link.get("_coupon", {}).get("manual"):
+            raise CheckFailed(f"{no} 号仅人工核价，助手未显示券后金额，不能自动切卡")
         if not (row["active"] or row["canStart"]):
             raise CheckFailed(f"没有找到 {no} 号的可用讲解控件，请核对本场商品列表")
 
@@ -153,7 +187,14 @@ class Bridge:
     def read(self, session):
         return normalize(self.exchange(session, "read").get("rows"))
 
-    def take(self, session, rows, previous, target):
-        data = self.exchange(session, "take", expected=fingerprint(rows), previous=previous, target=target)
+    def take(self, session, rows, previous, target, *, checked_link=None):
+        confirmed = None
+        if rows[target].get("priceKind") == "pair":
+            if (not checked_link or checked_link.get("number") != target or not checked_link.get("_coupon")
+                    or mismatch(rows[target], checked_link)):
+                raise CheckFailed("请先确认该商品本场的券后价")
+            confirmed = target
+        data = self.exchange(session, "take", expected=fingerprint(rows), previous=previous, target=target,
+                             confirmedPair=confirmed)
         if data.get("clicked") is not True:
             raise CheckFailed("没有取得讲解操作结果，请人工核对")

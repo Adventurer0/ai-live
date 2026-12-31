@@ -102,9 +102,13 @@ def snapshot(runtime, room, mode, card_mode):
         run = store.run_state()
         queue = store.queue_snapshot()
         stats = store.stats(queue)
+        cursor = store.script_index()
+        position = runtime.playout.script_position(card.get("sku"), cursor)
         switches = store.switches_recent(5, room=room)
         card["ready"] = store.card_ready(card, mode, card_mode)
-        card["script_ready"] = store.script_ready(card.get("sku"), mode)
+        review = store.script_review(card.get("sku")) or {}
+        card["script_ready"] = mode != "live" or bool(review.get("valid"))
+        card["script_fact_notice"] = store.script_fact_notice(review)
         inbox = store.inbox_recent(30)
         cfg = store.config()
 
@@ -122,6 +126,7 @@ def snapshot(runtime, room, mode, card_mode):
     return {
         "state": {"room": room, "card": card, "stage": stage, "run": run,
                   "playout": runtime.playout.snapshot(), "stats": stats, "queue": queue,
+                  "live_tools": {"paragraph": position, "cursor": cursor},
                   "switches": switches, "config": config, "card_mode": card_mode, "mode": mode,
                   "lease_age": store.stage_age_seconds(stage)},
         "health": runtime.dashboard_probe.status(stage),

@@ -4,13 +4,13 @@ const DigiDrafts = (() => {
   const groups = {
     product: ['product-sku','product-name','product-aliases','product-status'],
     fact: ['fact-field','fact-value','fact-unit','fact-condition','fact-quote','fact-from','fact-to','fact-speakable'],
-    llm: ['llm-model','llm-temp','llm-mode','llm-prompt'],
-    tts: ['tts-model','tts-voice','tts-format'],
+    llm: ['llm-model','llm-temp','llm-mode','llm-prompt','llm-thinking'],
+    tts: ['tts-model','tts-voice','tts-format','tts-rate'],
     voice: ['voice-select','voice-custom','voice-locked'],
     dm: ['dm-host','dm-port','dm-room'],
     preset: ['dm-presets'],
   };
-  const labels = {shop:'商品点播',importer:'话术导入',script:'讲解稿',product:'商品信息',fact:'商品资料',llm:'问答模型',tts:'声音模型',voice:'播报音色',dm:'转发接收器',preset:'预设问答'};
+  const labels = {shop:'商品点播',importer:'话术导入',script:'讲解稿',product:'商品信息',fact:'商品资料',llm:'问答模型',tts:'声音模型',voice:'播报音色',dm:'转发接收器',preset:'预设问答',direct:'临时播报',line:'实时改稿'};
   const targets = {shop:'switch',script:'studio',product:'studio',fact:'catalog',llm:'models',tts:'models',voice:'models',dm:'danmaku',preset:'danmaku'};
   const keyOf = (group,sku='') => group + (sku ? ':' + sku : '');
   let prefix = '', failed = false, records = new Map(), restored = new Set(), pending = null;
@@ -23,7 +23,7 @@ const DigiDrafts = (() => {
     if(!group) return ['llm','tts'].some(hasPendingSettings) || !!el('break-in-enabled').dataset.edited || !!el('reply-options').dataset.edited;
     const initial=settings.get(group);
     return !!initial && (el(group+'-base').value.trim()!==initial.url ||
-      el(group+'-enabled').checked!==initial.enabled || !!el(group+'-key').value);
+      el(group+'-enabled').checked!==initial.enabled || !!el(group+'-key').value || el(group+'-clear').checked);
   }
   function notice(){
     const button = el('draft-status');
@@ -167,6 +167,12 @@ const DigiDrafts = (() => {
       jump.textContent='继续编辑';
       jump.onclick=()=>{
         el('draft-dialog').close();
+        if(item.group==='direct' || item.group==='line'){
+          if(item.sku!==latest.card.sku) return feedback('切回 '+item.sku+' 后会恢复这份草稿。',true);
+          location.hash='#sec-live';
+          LiveTools.open(item.group);
+          return;
+        }
         if(item.group==='importer'){
           location.hash='#sec-studio';
           ScriptImporter.open();
@@ -203,6 +209,7 @@ const DigiDrafts = (() => {
           return;
         }
         saved(item.group,item.sku,item);
+        if(item.group==='direct' || item.group==='line') LiveTools.discard(item);
         if(item.group==='shop')Showcase.load(true);
         if(item.group==='importer') {
           ScriptImporter.resetScope();

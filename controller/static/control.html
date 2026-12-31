@@ -32,6 +32,7 @@
     <span>内容管理</span>
     <a href="#sec-studio" data-icon="box">商品与脚本</a>
     <a href="#sec-catalog" data-icon="book">商品资料</a>
+    <a href="#sec-replies" data-icon="bubble">规则回答</a>
     <a href="#sec-avatar" data-icon="user">数字人形象</a>
     <span>设置与记录</span>
     <a href="#sec-models" data-icon="mic">声音与大模型</a>
@@ -66,6 +67,7 @@
   <p id="sync-error" class="alert" role="alert" hidden></p>
   <p id="hold-banner" class="alert" role="alert" hidden></p>
   <a id="sh-live" href="#sec-switch" class="notice" hidden></a>
+  <a id="fact-expiry-alert" href="#sec-catalog" class="notice" role="status" hidden></a>
   <section id="sec-live">
     <div class="indicators panel">
       <a href="#sec-system"><i data-icon="cpu"></i><div><span id="engine-label">数字人引擎</span><strong id="p-engine">检测中</strong></div></a>
@@ -101,6 +103,38 @@
           <button id="btn-skip" data-icon="skip">跳过当前句</button>
           <button id="btn-loop-off" data-icon="repeat" hidden>停止循环</button>
         </div>
+        <div id="live-tools" hidden>
+          <div class="live-tools-head">
+            <div class="live-modes" role="group" aria-label="直播话术">
+              <button id="mode-say" aria-pressed="true" aria-controls="say-box">临时播报</button>
+              <button id="mode-edit" aria-pressed="false" aria-controls="line-box">实时改稿</button>
+            </div>
+            <a id="all-lines" href="#sec-studio">完整讲稿 <span data-icon="chevron"></span></a>
+          </div>
+          <div id="say-box">
+            <textarea id="say-text" rows="2" maxlength="300" aria-label="临时播报内容" placeholder="输入想让数字人说的原话，不经过问答，不写入循环稿。"></textarea>
+            <div class="live-actions">
+              <small id="say-count">0 / 300</small>
+              <button id="say-after" disabled title="等当前段落播完再说">接着播</button>
+              <button id="say-now" class="primary" disabled title="打断循环讲解，播完后续讲" aria-keyshortcuts="Control+Enter" data-icon="mic">立即插播</button>
+            </div>
+            <p class="live-tip" id="say-note" role="status"></p>
+          </div>
+          <div id="line-box" hidden>
+            <div class="line-picker">
+              <select id="line-select" aria-label="选择要修改的讲稿段落"></select>
+              <button id="line-locate">定位当前</button>
+              <button id="line-reload">重载</button>
+            </div>
+            <textarea id="line-text" rows="4" maxlength="600" aria-label="修改所选段落"></textarea>
+            <div class="live-actions">
+              <label id="line-review" hidden><input id="line-approved" type="checkbox"><span id="line-until"></span></label>
+              <button id="line-save" disabled class="primary">保存本段</button>
+            </div>
+            <p class="live-tip" id="line-note" role="status"></p>
+          </div>
+        </div>
+        <p id="tools-upgrade" class="live-tip" hidden>下次重启工作台后可使用临时播报和实时改稿。</p>
       </article>
       <article class="panel pending">
         <div class="panel-title"><h2 data-icon="queue">待播队列 <span id="queue-count">0</span></h2>
@@ -146,6 +180,7 @@
       </div>
       <div id="sh-alert" role="status" hidden></div>
       <div id="sh-warning" role="status" hidden></div>
+      <div id="sh-reviews" hidden></div>
       <div class="sh-tabs" aria-label="点播配置">
         <button data-sh-tab="links" aria-pressed="true">链接与报价</button>
         <button data-sh-tab="talks" aria-pressed="false">共用短讲</button>
@@ -300,7 +335,7 @@
     <textarea id="comment-text" placeholder="例：这个电池能拆下来吗？">这个电池能拆下来吗？</textarea>
     <div class="row" style="margin-top:8px">
       <button id="btn-send" class="primary" data-icon="send">提问并排队播报</button>
-      <button id="btn-preview">预览判定</button><a href="#sec-danmaku">检查直播间接入</a>
+      <button id="btn-preview">预览判定</button><a href="#sec-replies">编辑规则回答</a><a href="#sec-danmaku">检查直播间接入</a>
     </div>
     <div class="row" id="quick-comments"></div>
     <pre id="result">—</pre>
@@ -351,6 +386,7 @@
     <p class="hint" id="reply-privacy"></p>
     <label class="check"><input id="channel-startup" type="checkbox"> 下次启动工作台时自动接收并回答视频号评论</label>
     <h3><label for="dm-presets">预设问答 <span id="dm-sku"></span></label></h3>
+    <p class="hint">这里按完整问法匹配。登机、充电等内置回答请到 <a href="#sec-replies">规则回答 ›</a> 按商品编辑。</p>
     <p class="hint">每行一条，用竖线分隔不同问法。已保存的答案仅用于当前商品，切品时会自动切换。正式直播仍会检查商品资料。</p>
     <textarea id="dm-presets" maxlength="8000" rows="4" placeholder="怎么购买|怎么买 = 点开正在讲解的商品卡就可以查看购买选项。"></textarea>
     <div class="row reply-save">
@@ -403,18 +439,90 @@
 
   </section>
 
+  <section id="sec-replies" class="wide" hidden>
+    <div class="rr-head">
+      <div><h2>商品问答库</h2><p>每款商品独立保存。切换下方商品只影响编辑，不会切换直播间商品卡。</p></div>
+      <div class="rr-tools"><label for="rr-sku">编辑商品</label><select id="rr-sku"></select><button id="rr-refresh">重新读取</button></div>
+    </div>
+    <p id="rr-status" role="status" hidden></p>
+    <div id="rr-body" hidden>
+      <div class="rr-index">
+        <div class="rr-filters">
+          <input type="search" id="rr-search" aria-label="搜索规则和预设" placeholder="搜索问法、回答或关键词，如 飞机">
+          <div class="rr-tools">
+            <select id="rr-group" aria-label="筛选回答类型"></select>
+            <button id="rr-new" title="为该商品新增按原话匹配的预设问答">＋ 新预设</button>
+          </div>
+          <small id="rr-count"></small>
+        </div>
+        <div id="rr-list" aria-label="问答列表"></div>
+      </div>
+      <div id="rr-panel">
+        <div class="rr-title"><div><small id="rr-category"></small><h2 id="rr-title"></h2></div><span id="rr-badge"></span></div>
+        <div id="rr-history" hidden></div>
+        <p id="rr-usage"></p>
+        <div id="rr-question-row" hidden>
+          <label for="rr-questions">匹配问法 <small>每行一句，最多 8 句。完整问法命中时先用预设。</small></label>
+          <textarea rows="2" id="rr-questions" maxlength="647"></textarea>
+        </div>
+        <div id="rr-settings">
+          <div class="rr-radio" role="group" aria-label="回答方式">
+            <button data-rr-mode="default">用内置回答<small>跟随系统与模型设置</small></button>
+            <button data-rr-mode="custom">用我的回答<small>命中后按下方话术说</small></button>
+            <button data-rr-mode="mute">不回答<small>跳过本条，不转模型</small></button>
+          </div>
+        </div>
+        <div id="rr-priority">
+          <details id="rr-related"><summary id="rr-related-title"></summary><div id="rr-related-list"></div></details>
+          <label><input type="checkbox" id="rr-first">本条规则优先于相同问法的精确预设</label>
+          <small id="rr-order"></small>
+        </div>
+        <div id="rr-copy">
+          <div class="rr-tools"><label for="rr-text">回答话术</label><small id="rr-length"></small><button type="button" id="rr-reset">恢复内置</button></div>
+          <textarea id="rr-text" rows="3" maxlength="280" aria-describedby="rr-token-help"></textarea>
+          <div id="rr-insert"><small id="rr-token-help">点击插入变量，播报时自动读取所选商品资料。</small><div id="rr-vars"></div></div>
+        </div>
+        <div class="rr-sample">
+          <strong id="rr-preview-title">口播预览</strong><p id="rr-preview"></p><small id="rr-detail"></small>
+        </div>
+        <div id="rr-scope"><details id="rr-more"><summary id="rr-summary"></summary>
+          <p>默认只更新当前商品。另选的商品会覆盖同一条规则，保存后各自独立。请核对各款参数。</p>
+          <button id="rr-only" type="button" hidden>仅选当前商品</button>
+          <div id="rr-targets"></div>
+        </details></div>
+        <div role="alert" id="rr-error" hidden></div>
+        <div id="rr-undo-wrap" hidden><button id="rr-undo" type="button">撤回参考答法</button><small> 仅替换了编辑框文字，尚未保存。</small></div>
+        <div class="rr-tools rr-footer">
+          <button class="primary" id="rr-save">保存这条规则</button>
+          <button id="rr-drop">撤销修改</button><button id="rr-delete" hidden>删除预设</button>
+          <small id="rr-save-note"></small>
+        </div>
+        <div id="rr-trial">
+          <label for="rr-question">无声试问 <small>使用当前编辑内容测试单款问答，不调模型、不播音、不切卡。</small></label>
+          <div class="rr-tools"><input id="rr-question" maxlength="300" placeholder="输入观众的问题"><button id="rr-test">查看命中结果</button></div>
+          <div id="rr-result" role="status" hidden></div>
+        </div>
+      </div>
+    </div>
+  </section>
   <section id="sec-catalog" class="wide">
     <h2>商品资料 <span class="version-label">版本 <span id="catalog-version">—</span></span></h2>
     <div class="row">
       <label class="inline">SKU</label>
       <select id="fact-sku"></select>
       <button id="btn-facts-refresh">刷新资料</button>
+      <button data-replies-for="fact-sku">编辑这款的规则回答 ›</button>
     </div>
     <table>
       <thead><tr><th>字段</th><th>值</th><th>单位</th><th>条件</th><th>出处</th><th>测试</th><th>有效期</th><th>操作</th></tr></thead>
       <tbody id="facts-body"></tbody>
     </table>
     <h3>新增 / 修改一条资料</h3>
+    <div id="price-guide" hidden class="fix-guide" role="status">
+      <strong id="price-guide-title"></strong>
+      <p id="price-guide-note"></p>
+      <a href="#sec-switch">返回商品切换</a>
+    </div>
     <div class="grid3">
       <div><label>字段</label><select id="fact-field"></select></div>
       <div><label>数值</label><input id="fact-value" placeholder="例：9"></div>
@@ -491,8 +599,10 @@
           <label class="check" id="imp-edited-wrap" hidden><input type="checkbox" id="imp-edited">已核对修改，使用编辑后的文字</label>
           <div class="imp-verify">
             <label class="check"><input type="checkbox" id="imp-approved"><span id="imp-approval-label">已核对全部参数、价格和售后，启用商品并作为正式稿</span></label>
-            <label id="imp-date-wrap" hidden>核对有效至（含当天）<input id="imp-until" type="date"></label>
+            <label class="check" id="imp-permanent-wrap" hidden><input type="checkbox" id="imp-permanent">讲稿长期有效</label>
+            <label id="imp-date-wrap" hidden><span id="imp-date-label">核对有效至（含当天）</span><input id="imp-until" type="date"></label>
           </div>
+          <p id="imp-period-note" class="hint" hidden>循环稿不限期。价格、退换和保修资料单独设期限，到期会提醒，循环继续播原文。</p>
           <details id="imp-fact-box" hidden>
             <summary id="imp-fact-summary">可选商品资料</summary>
             <p class="hint">核对原文后勾选需要一起保存的资料。价格和售后按有效期管理，只用于已核对的正式稿。</p>
@@ -518,11 +628,18 @@
     </div>
     <div class="grid2 content-editors">
       <div>
-        <h3>商品列表</h3>
-        <table>
+        <div class="product-heading"><h3>商品列表</h3>
+          <button id="trash-toggle" aria-expanded="false" aria-controls="product-trash" hidden>回收站</button>
+        </div>
+        <div id="product-trash" hidden>
+          <p class="hint">恢复后保留原资料、讲稿和核对日期。恢复操作不会切卡或开播。</p>
+          <div id="trash-list"></div>
+        </div>
+        <table id="products-table">
           <thead><tr><th>SKU</th><th>名称</th><th>状态</th><th>别名</th><th>资料</th><th>操作</th></tr></thead>
           <tbody id="products-body"></tbody>
         </table>
+        <p class="hint" id="trash-upgrade" hidden>重启工作台后可删除和恢复本地商品。</p>
         <h3>商品信息</h3>
         <div class="grid2">
           <div><label>SKU</label><input id="product-sku" placeholder="例：A13"></div>
@@ -534,7 +651,7 @@
         <p class="hint">保存后请到<a href="#sec-catalog">商品资料</a>补充参数与出处，数字人才能回答相关问题。</p>
       </div>
       <div>
-        <h3>循环讲稿</h3>
+        <div class="product-heading"><h3>循环讲稿</h3><button data-replies-for="script-sku">编辑规则回答 ›</button></div>
         <div class="row">
           <select id="script-sku"></select>
           <button id="btn-script-load">重新载入原稿</button>
@@ -548,15 +665,30 @@
           <p id="imp-archive-note" class="hint"></p>
         </details>
         <p id="script-draft-note" class="draft-note" hidden></p>
+        <div id="script-review" class="fix-guide">
+          <div class="review-heading"><strong id="script-review-title">正式稿核对</strong><a href="#sec-switch" id="review-back" hidden>返回商品切换</a></div>
+          <p id="script-review-status" role="status"></p>
+          <p id="script-review-help" class="hint"></p>
+          <label class="check"><input id="script-approved" type="checkbox" aria-describedby="script-review-help"> 已核对本稿全部参数、价格与服务承诺，可用于正式直播</label>
+          <div id="script-review-dates">
+            <label class="check" id="script-permanent-wrap" hidden><input type="checkbox" id="script-permanent" aria-describedby="script-date-range">长期有效 · 循环讲稿不设截止日期</label>
+            <div id="script-dated">
+              <label for="script-until">核对有效至（含当天）</label>
+              <div class="review-date-row">
+                <input id="script-until" type="date" aria-describedby="script-date-range">
+                <button type="button" id="script-use-limit" hidden></button>
+              </div>
+            </div>
+            <small id="script-date-range"></small>
+          </div>
+          <div class="review-actions">
+            <button id="btn-script-save" class="primary">保存当前讲稿</button>
+            <button type="button" id="script-read">查看讲稿</button>
+          </div>
+        </div>
         <div id="script-editor"></div>
         <button id="btn-script-add">添加一段</button>
-        <p id="script-review-status" class="hint"></p>
-        <label class="check"><input id="script-approved" type="checkbox"> 已核对本稿全部参数、价格与服务承诺，可用于正式直播</label>
-        <div id="script-review-dates" hidden>
-          <label for="script-until">核对有效至（含当天）</label>
-          <input id="script-until" type="date">
-        </div>
-        <button id="btn-script-save" class="primary" style="margin-top:10px">保存当前讲稿</button>
+        <button type="button" id="script-return">返回核对与保存 ↑</button>
         <p class="hint">演练时可直接保存。正式模式只循环播出已核对且有效的讲稿。修改主档、资料或稿件后请重新核对。已交给引擎的语音需要用跳过或急停停止。</p>
       </div>
     </div>
@@ -602,50 +734,56 @@
     </article>
     <div id="full-avatar">
     <h2 data-icon="user">数字人形象</h2>
-    <p class="hint">形象由 LiveTalking 的 <code>data/avatars/</code> 目录提供。选择后需要“重启引擎应用形象”，等待虚拟摄像头恢复或重新打开 WebRTC 舞台。生成任务在引擎里跑，完成后刷新列表即可看到。</p>
+    <p class="hint">生成完成后自动刷新形象列表。选择新形象并重启引擎才会切换，重启期间画面会中断。</p>
     <div class="row">
       <button id="btn-avatar-refresh">刷新形象列表</button>
+      <button id="avatar-jump">查看训练任务</button>
       <button id="btn-engine-restart" class="danger">重启引擎应用形象</button>
       <span id="avatar-current" class="hint">当前：—</span>
     </div>
     <div id="avatar-grid" class="avatar-grid"></div>
 
-    <h3>生成新形象（上传一段正脸说话视频）</h3>
+    <h3>生成新形象</h3>
+    <p id="avatar-model-note" class="hint">上传正脸视频，用已有口型模型提取画面、人脸和坐标，供直播时驱动。</p>
     <form id="avatar-form" class="grid2">
       <label>形象 ID（字母/数字/下划线，留空自动生成）
         <input id="avatar-id" placeholder="如 wav2lip256_host2">
       </label>
       <label>生成模型
         <select id="avatar-model">
-          <option value="wav2lip">wav2lip（快，口型）</option>
-          <option value="musetalk">musetalk（更清晰，较慢）</option>
+          <option value="wav2lip">Wav2Lip</option>
+          <option value="musetalk">MuseTalk</option>
         </select>
       </label>
       <label>视频文件（正脸、光线稳定、5–60 秒）
         <input id="avatar-video" type="file" accept="video/*">
       </label>
-      <label>训练尺寸 img_size
+      <label>人脸图像尺寸（像素，需与口型模型匹配）
         <input id="avatar-size" type="number" value="256">
       </label>
-      <label>bbox_shift
+      <label hidden>人脸框偏移（MuseTalk）
         <input id="avatar-bbox" type="number" value="0">
       </label>
-      <label>pads
+      <label>人脸框边距（上、下、左、右，单位为像素）
         <input id="avatar-pads" value="0 10 0 0">
       </label>
-      <label>face_det_batch_size
-        <input id="avatar-facedet" type="number" value="4">
+      <label>每批检测帧数（显存不足时改为 2 或 1）
+        <input id="avatar-facedet" type="number" min="1" value="4">
       </label>
       <div class="row">
         <button id="btn-avatar-generate" type="submit" class="primary">提交生成任务</button>
-        <span id="avatar-task-msg" class="hint"></span>
+        <span id="avatar-task-msg" class="hint" role="status"></span>
       </div>
     </form>
-    <h3>引擎生成任务</h3>
-    <table>
-      <thead><tr><th>任务 ID</th><th>形象</th><th>模型</th><th>进度</th><th>状态</th><th>信息</th></tr></thead>
-      <tbody id="avatar-tasks-body"></tbody>
-    </table>
+    <div id="avatar-jobs">
+      <div class="row between">
+        <h3>训练任务</h3>
+        <span class="hint" id="avatar-poll" role="status"></span>
+        <button id="avatar-refresh-jobs">刷新进度</button>
+      </div>
+      <div id="avatar-upload" hidden></div>
+      <div id="avatar-tasks-body" role="list" aria-label="形象生成任务"></div>
+    </div>
     </div>
   </section>
 
@@ -700,12 +838,22 @@
       <label>模型名
         <input id="llm-model" placeholder="deepseek-v4.1-flash">
       </label>
-      <label>API Key
-        <input id="llm-key" type="password" placeholder="留空表示不修改；已保存时显示为 ***">
+      <div><label>API Key
+        <input id="llm-key" type="password" placeholder="留空不修改" autocomplete="new-password">
       </label>
+      <label class="check clear-key" id="llm-clear-wrap" hidden><input type="checkbox" id="llm-clear">保存时清除已保存的密钥</label></div>
       <label>回复随机性（0–1）
         <input id="llm-temp" type="number" step="0.1" min="0" max="1" value="0.4">
       </label>
+      <label>模型思考模式
+        <select id="llm-thinking">
+          <option value="auto">自动 · 直播优先快速回答</option>
+          <option value="default">跟随接口默认值</option>
+          <option value="disabled">请求关闭思考</option>
+          <option value="enabled">请求开启思考</option>
+        </select>
+      </label>
+      <p class="hint" id="llm-thinking-hint" role="status"></p>
       <label class="wide">系统提示词（可选，留空用内置直播口播规则）
         <textarea id="llm-prompt" rows="4" placeholder="留空使用默认：只依据商品资料、80 字内、不编造价格库存……"></textarea>
       </label>
@@ -733,8 +881,16 @@
       <label>返回格式
         <select id="tts-format"><option value="wav">wav</option><option value="mp3">mp3</option><option value="pcm">pcm</option></select>
       </label>
-      <label>API Key
-        <input id="tts-key" type="password" placeholder="留空表示不修改；已保存时显示为 ***">
+      <div><label>API Key
+        <input id="tts-key" type="password" placeholder="留空不修改" autocomplete="new-password">
+      </label>
+      <label class="check clear-key" id="tts-clear-wrap" hidden><input type="checkbox" id="tts-clear">保存时清除已保存的密钥</label></div>
+      <label class="wide" id="tts-rate-wrap" hidden>PCM 采样率（单声道，16 位小端）
+        <select id="tts-rate">
+          <option>8000</option><option>16000</option><option>22050</option><option selected>24000</option>
+          <option>32000</option><option>44100</option><option>48000</option>
+        </select>
+        <small>按语音接口输出的 Hz 数选择，设置不一致会影响语速和音调。</small>
       </label>
       <div class="row">
         <button id="btn-tts-save" class="primary">保存合成配置</button>
@@ -794,6 +950,11 @@
       <li>在「商品切换」核对商品卡，并在「商品与脚本」确认该商品有话术。演练卡仅在本机生效。</li>
       <li>回到「直播总控」，解除暂停或安全保持后开启循环讲解。形象预览为静态图，实际画面请在输出端检查。控制台不会自动开播。</li>
     </ol>
+    <h3>删除和恢复商品</h3>
+    <p>在「商品与脚本 → 商品列表」点「删除」，核对名称后移入回收站。点列表右上角的「回收站」可恢复商品、讲稿和资料。微信小店和视频文件不受影响。当前商品请先切换，已绑定商品请先解绑并保存。</p>
+    <h3>临时播报和实时改稿</h3>
+    <p>在「直播总控」的播报控制下方输入原话，点「立即插播」或按 Ctrl + Enter 打断循环讲解。「接着播」会等当前段播完。两种方式都会等正在进行的弹幕回答说完。临时内容只播一次，由当前语音服务合成，不会向问答模型提问。暂停时可以写草稿，恢复排播后再手动发送。</p>
+    <p>点「实时改稿」，选中一段或点「定位当前」，改好后核对并保存。已经开始播的段落会说完，下次再讲到这段时采用新稿。整组播出的短稿下轮生效。需要增删、重新分段或调整链接时，点「完整讲稿」进入「商品与脚本」的循环讲稿编辑区。</p>
     <h3>托盘和自动保存</h3>
     <p>桌面版点「托盘」后，排播和接收继续运行。双击托盘图标恢复，右键可修改关闭偏好或全部退出。退出只关闭 DigiLive，若在推流，请先在直播伴侣结束直播。</p>
     <p>讲稿、商品、资料和部分模型表单在输入时保存到本机草稿。发布、审核、应用音色或更改接口仍需明确保存。口令、密钥、接口地址和评论不写入草稿。</p>
@@ -805,10 +966,36 @@
     <h3>调整形象与声音</h3>
     <p>更换形象后需要重启引擎。请在停播时操作。音色从下一句起生效。试听会暂停排播，试听后回到总控继续。模型连接测试使用已保存的配置。</p>
     <h3>没有声音时</h3>
-    <p>先检查引擎和输出是否在线，核对商品卡、暂停和循环状态。急停会清空待播队列，解除后需要重新开启循环。若引擎显示正在发声但观众听不见，请检查声卡和直播伴侣的音频源。</p>
+    <p>先看「直播总控」。如果显示「排播已暂停」且循环已开，点击「继续排播」。急停会清空待播队列，解除后需要重新开启循环。</p>
+    <p>如果显示「声卡输出中断」，检查 Windows 选中的声音输出设备是否在线。数字人引擎会自动重连。设备恢复后，点击「解除保持」，再点「开启循环讲解」，从中断的讲稿段落继续。</p>
+    <p>如果本机有声、观众听不见，请检查直播伴侣采集的音频源是否与 Windows 输出设备一致，并核对静音开关和音量。</p>
     <p>「播报队列」可以核对每句话的结果，「操作记录」可查看暂停与异常的原因。</p>
   </div>
 </div>
+<dialog id="sh-coupon" class="workspace-dialog" aria-labelledby="sh-coupon-title">
+  <div class="dialog-title"><h2 id="sh-coupon-title">核对券后价</h2><button id="sh-coupon-close" class="icon-only" data-icon="x" aria-label="取消核价"></button></div>
+  <p id="sh-coupon-item"></p>
+  <label>本机商品<select id="sh-coupon-sku"></select></label>
+  <label>券后对应的商品报价<select id="sh-coupon-quote"></select></label>
+  <div class="coupon-fields">
+    <label>原价（元）<input id="sh-original" inputmode="decimal" maxlength="12" placeholder="输入原价"></label>
+    <label>优惠券（元）<input id="sh-discount" inputmode="decimal" maxlength="12" placeholder="自动计算"></label>
+  </div>
+  <output id="sh-equation" aria-live="polite"></output>
+  <small id="sh-coupon-hint"></small>
+  <label class="coupon-verify"><input type="checkbox" id="sh-coupon-verified">我已核对本场商品 ID、套餐、领券条件和券后价</label>
+  <div class="dialog-actions"><button id="sh-coupon-cancel">取消</button><button id="sh-coupon-ok" class="primary" disabled>确认券后价并匹配</button></div>
+</dialog>
+<dialog id="recycle-dialog" aria-labelledby="recycle-title" aria-describedby="recycle-description" class="workspace-dialog">
+  <div class="dialog-title"><h2 id="recycle-title"></h2></div>
+  <strong id="recycle-name"></strong>
+  <p id="recycle-description"></p>
+  <p id="recycle-error" role="alert" hidden></p>
+  <div class="dialog-actions">
+    <button id="recycle-cancel" autofocus>取消</button>
+    <button id="recycle-confirm"></button>
+  </div>
+</dialog>
 <dialog id="close-dialog" aria-labelledby="close-heading" class="workspace-dialog">
   <div class="dialog-title"><h2 id="close-heading">关闭工作台</h2><button class="icon-only" data-dismiss data-icon="x" aria-label="取消关闭"></button></div>
   <p id="close-info"></p>
@@ -828,6 +1015,8 @@
 <script src="/static/workspace.js"></script>
 <script src="/static/importer.js"></script>
 <script src="/static/showcase.js"></script>
+<script src="/static/replies.js"></script>
+<script src="/static/avatar_jobs.js"></script>
 <script src="/static/control.js"></script>
 </body>
 </html>

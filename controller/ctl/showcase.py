@@ -36,7 +36,8 @@ class Director:
         self.thread = threading.Thread(target=self._run, name="shop-presenter", daemon=True)
         self.cfg = links.read()
         self.items = links.catalog()
-        self.bindings = links.bindings(self.cfg)
+        self._bindings = links.bindings(self.cfg)
+        self._coupons = {}
         self.last_read = self.proof = None
         self.armed = self.activating = False
         self.message, self.phase = "", "off"
@@ -85,20 +86,73 @@ class Director:
         found = self.last_read
         return found["rows"] if found and found["session"] == self.feed.session() else {}
 
-    def script_warning(self, sku, rows=None):
+    def _valid_coupons(self, rows, bound):
+        if not self._coupons:
+            return {}
+        session, day = self.feed.session(), store.today()
+        return {n: receipt for n, receipt in self._coupons.items()
+                if n in rows and receipt[:4] == (session, day, bound.get(n), shop.fingerprint({n: rows[n]}))}
+
+    @property
+    def bindings(self):
+        bound = self._bindings
+        if not self.last_read:
+            return bound
+        rows = self.shelf()
+        checks = self._valid_coupons(rows, bound)
+        result = dict(bound)
+        for n, row in rows.items():
+            if n in checks:
+                result[n] = dict(bound[n], _coupon=checks[n][4])
+            elif n in bound and row.get("priceKind") == "coupon" and not shop.mismatch(row, bound[n]):
+                result[n] = dict(bound[n], _coupon_price=True)
+        return result
+
+    def _check_coupons(self, data, rows):
+        requested = data.get("coupon_checks", [])
+        if not isinstance(requested, list) or len(requested) > 100:
+            raise CheckFailed("请逐行核对券后价")
+        if not requested:
+            return {}
+        proof = self._current_proof()
+        if not proof or proof["id"] != data.get("read_id"):
+            raise CheckFailed("核价所用的货架已过期，请重新读取并确认券后价")
+        bound = links.bindings(links.validate(data, links.catalog(), complete=False))
+        checks = {}
+        for check in requested:
+            n = check.get("number") if isinstance(check, dict) else None
+            if type(n) is not int or n not in bound or n in checks:
+                raise CheckFailed("核价链接重复或未绑定")
+            coupon = shop.confirm_coupon(rows.get(n), bound[n], check)
+            checks[n] = (proof["session"], store.today(), bound[n], shop.fingerprint({n: rows[n]}), coupon)
+        # 编辑期间商品可能已被换掉。保存之前只读复核，绝不下发讲解操作。
+        current = self.bridge.read(proof["session"])
+        if (self._current_proof() is not proof or shop.fingerprint(current) != shop.fingerprint(rows)):
+            self.proof = None
+            self.last_read = dict(proof, rows=current)
+            self._coupons = {}
+            raise CheckFailed("货架已变化，请重新读取并确认券后价")
+        return checks
+
+    def script_warning(self, sku, rows=None, *, bound=None, version=None):
         rows = self.shelf() if rows is None else rows
         if not rows or not any(r.get("priceKind") for r in rows.values()):
             return ""
         info = self.items.get(sku, {})
         # 绑定依赖已审核的商品资料。改稿或改价后，旧绑定不能直接用于新稿。
-        if self.cfg["revision"] and self.cfg["catalog_version"] != store.catalog_version():
+        if self.cfg["revision"] and self.cfg["catalog_version"] != (store.catalog_version() if version is None else version):
             return "商品资料已更新，请在「商品切换」重新核对讲稿和报价并保存"
         # 只核对原稿里明写的编号，不自动改写正式稿。
+        if bound is None:
+            bound = self.bindings
         for n in info.get("references", []):
-            binding = self.bindings.get(n)
+            binding = bound.get(n)
             if not binding or binding["sku"] != sku or shop.mismatch(rows.get(n), binding):
                 return f"「{info['name']}」原稿提到 {n} 号，但与本场绑定或价格不符，请先核对讲稿"
-        for n, binding in self.bindings.items():
+            approved = {q["quote"] for q in info.get("quotes", []) if q["number"] == n}
+            if approved and binding["quote"] not in approved:
+                return f"「{info['name']}」讲稿中的 {n} 号与资料标注的套餐报价不一致，请核对编号和讲稿"
+        for n, binding in bound.items():
             if binding["sku"] == sku:
                 issue = shop.mismatch(rows.get(n), binding)
                 if issue:
@@ -110,14 +164,18 @@ class Director:
         with self.guard:
             active = self.armed
             observed = self.shelf()
-            conflicts = {str(n): issue for n, b in self.bindings.items()
+            bound = self.bindings
+            conflicts = {str(n): issue for n, b in bound.items()
                          if observed and (issue := shop.mismatch(observed.get(n), b))}
-            warnings = {sku: issue for sku in self.items if (issue := self.script_warning(sku, observed))}
+            version = store.catalog_version() if observed else None
+            warnings = {sku: issue for sku in self.items
+                        if (issue := self.script_warning(sku, observed, bound=bound, version=version))}
             data = {"armed": active, "phase": self.phase, "message": self.message,
                     "connected": bool(self.feed.session()), "current": self.current,
                     "focus": (self.focus or {}).get("number"), "home": (self.home or {}).get("number"),
                     "queue": [r["number"] for r in self.queue], "seconds_left": max(0, round(self.until - self.clock())),
                     "read_id": proof["id"] if proof else "", "observed": list(observed.values()),
+                    "coupons": {str(n): b["_coupon"] for n, b in bound.items() if "_coupon" in b},
                     "conflicts": conflicts, "script_warnings": warnings,
                     "video": self.scene.status(detail=detail), "revision": self.cfg["revision"]}
         if detail:
@@ -161,8 +219,10 @@ class Director:
                                 observed = known.get(row.get("number")) if type(row.get("number")) is int else None
                                 if not observed or observed["id"] != row["product_id"]:
                                     raise CheckFailed("本场商品 ID 或编号已变化，请重新读取货架后绑定")
+                    checks = self._check_coupons(data, known)
                     self.cfg = links.save(data, video)
-                    self.items, self.bindings = links.catalog(), links.bindings(self.cfg)
+                    self.items, self._bindings = links.catalog(), links.bindings(self.cfg)
+                    self._coupons = {**self._valid_coupons(known, self._bindings), **checks}
                     self.scene.configure(video, self.items)
                     self._follow_card()
                     self.message = "已保存，自动切卡需要每场单独启用"
@@ -174,6 +234,7 @@ class Director:
                     self.proof = None
                     session = self.feed.session()
                     rows = self.bridge.read(session)
+                    self._coupons = self._valid_coupons(rows, self._bindings)
                     self.last_read = self.proof = dict(session=session, rows=rows, id=uuid.uuid4().hex, at=self.clock())
                     self.message = "请逐行核对商品、链接和报价，本次读取 3 分钟内有效"
                 elif op == "arm":
@@ -259,6 +320,8 @@ class Director:
             raise CheckFailed("背景尚未输出，请检查背景窗口或虚拟摄像头")
         rows = self.bridge.read(proof["session"])
         if shop.fingerprint(rows) != shop.fingerprint(proof["rows"]) or shop.active(rows) != shop.active(proof["rows"]):
+            self._coupons = self._valid_coupons(rows, self._bindings)
+            self.last_read = dict(proof, rows=rows)
             self.proof = None
             raise CheckFailed(shop.ERRORS["changed"])
         shop.check_map(rows, self.bindings)
@@ -391,6 +454,8 @@ class Director:
         rows = self.bridge.read(self.session)
         self._verify()
         if shop.fingerprint(rows) != shop.fingerprint(self.snapshot):
+            self._coupons = self._valid_coupons(rows, self._bindings)
+            self.last_read = dict(session=self.session, rows=rows)
             raise CheckFailed(shop.ERRORS["changed"])
         self.last_observed = self.clock()
         active = shop.active(rows)
@@ -476,7 +541,9 @@ class Director:
         self._verify()
         if p.paused:
             raise CheckFailed("已暂停，请人工核对讲解卡")
-        self.bridge.take(self.session, self.snapshot, self.current, n)
+        bound = self.bindings
+        shop.check_map(self.snapshot, bound)
+        self.bridge.take(self.session, self.snapshot, self.current, n, checked_link=bound[n])
         store.audit("showcase.take", "assistant", f"{self.current} -> {n} 号，仅已发起，等待回读")
 
     def _commit(self):
@@ -527,7 +594,8 @@ class Director:
             row = store.utterance_add("spot", text, sku=link["sku"], card_epoch=self.epoch,
                 catalog_version=self.cfg["catalog_version"], priority=9, expires_seconds=240,
                 actor="assistant", room_id=self.room, session_epoch=self.stage[0],
-                run_epoch=store.run_state()["run_epoch"], valid_until=min(item["price_until"], item["script_until"]),
+                run_epoch=store.run_state()["run_epoch"],
+                valid_until=min(filter(None, (item["price_until"], item["script_until"])), default=""),
                 evidence={"number": self.current, "revision": self.cfg["revision"]})
             if not row:
                 raise CheckFailed("排播状态已改变，点播未提交")

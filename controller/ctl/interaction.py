@@ -6,7 +6,8 @@ import re
 import threading
 import time
 
-from . import llm, qa, store
+from . import llm, qa, store, reply_rules
+from .rulebook import template
 
 SCOPES = ("product", "simple", "all")
 _LOCAL = re.compile(r"^(?:你好|您好|哈喽|早上好|中午好|晚上好|大家好|在吗|谢谢|感谢|收到|听得到吗|听得见吗|有声音吗|能听到吗|看得到吗|看得见吗|能看到吗|现在几点(?:钟)?|几点(?:钟)?了?|今天几号|今天星期几|今天周几|你是谁|你叫什么(?:名字)?|你是数字人吗|是真人吗|你是机器人吗)$")
@@ -41,23 +42,24 @@ def simple_request(text):
     return t if _LOCAL.fullmatch(t) else ""
 
 
-def _simple(text):
+def simple_kind(text):
     t = simple_request(text)
     if not t:
         return ""
     if "几点" in t:
-        now = store.now()
-        return f"现在是北京时间{now.hour}点{now.minute:02d}分。"
+        return "clock"
     if t.startswith("今天"):
-        now = store.now()
-        return f"今天是{now.month}月{now.day}日，星期{'一二三四五六日'[now.weekday()]}。"
+        return "date"
     if re.search(r"谁|叫什么|数字人|真人|机器人", t):
-        return "我是直播间的数字人助手，可以为您介绍商品和解答问题。"
+        return "identity"
     if t in ("谢谢", "感谢", "收到"):
-        return "不客气，还有想了解的可以继续问。"
-    if "声音" in t or "听" in t or "看" in t:
-        return "我看到您的留言了，能听清的话可以在评论区告诉我。"
-    return "你好，欢迎来到直播间，有什么想了解的可以直接问我。"
+        return "thanks"
+    return "signal" if "声音" in t or "听" in t or "看" in t else "greeting"
+
+
+def _simple(text):
+    kind = simple_kind(text)
+    return template(kind).format(**reply_rules.time_values()) if kind else ""
 
 
 def parse_presets(value):
@@ -90,6 +92,11 @@ def preset_text(settings, sku):
 
 
 def resolve(text, ctx, cfg):
+    base = _resolve(text, ctx, cfg)
+    return reply_rules.apply(base, ctx, cfg, text)
+
+
+def _resolve(text, ctx, cfg):
     original = qa.analyze(text, ctx)
     if original.get("reason") in _PROTECTED:
         return original
@@ -104,31 +111,37 @@ def resolve(text, ctx, cfg):
             and not set(qa.find_skus(text, ctx["products"])) - {active}):
         for row in (settings.get("presets") or {}).get(active) or []:
             if any(key(q) == key(text) for q in row["questions"]):
+                # 仅在精确命中时再判断一次没有预设的走向。保留预设原文，关闭优先后即可恢复。
+                if settings.get("answers", {}).get(active):
+                    base = _resolve(text, ctx, {**cfg, "interaction": {**settings, "presets": {}}})
+                    choice = reply_rules.configured(cfg, active, reply_rules.rule_key(base))
+                    if choice and choice.get("first"):
+                        return base
                 if ctx.get("mode") == "live" and not llm.live_answer_supported(row["answer"], ctx, original):
                     break
                 return {"action": "answer", "spoken": row["answer"], "reason": "preset",
                         "subject_sku": active, "evidence": original.get("evidence", [])}
     # 预设优先。问整款的特点时现有商品卡已够回答，不能让它排在慢模型后面。
     # 具体部件、颜色、材料等不套用整机摘要，缺资料时交给原问答策略。
-    if (cfg.get("llm") or {}).get("mode") != "primary":
-        summary = fallback(text, ctx, original)
+    if (cfg.get("llm") or {}).get("mode") != "primary" or reply_rules.configured(cfg, active, "grounded_summary"):
+        summary = _summary(text, ctx, original)
         if summary.get("reason") == "grounded_summary":
             return summary
     if scope in ("simple", "all"):
         reply = _simple(text)
         if reply:
-            return {"action": "answer", "spoken": reply, "reason": "simple", "evidence": []}
+            return {"action": "answer", "spoken": reply, "reason": "simple", "rule_key": simple_kind(text), "evidence": []}
     if (original.get("action") == "silent" and scope == "all" and
             original.get("reason") in ("offtopic", "other_product") and _ASK.search(text)
             and not qa.SCHEDULE.search(text) and not qa.PERSONAL.search(text)):
         if not cfg.get("llm", {}).get("enabled"):
             return {"action": "silent", "reason": "general_disabled"}
-        return {"action": "handoff", "reason": "general", "spoken": "这个问题我还不确定，咱们先聊聊商品吧。"}
+        return {"action": "handoff", "reason": "general", "spoken": template("general")}
     return original
 
 
 def use_model(rule, options):
-    if rule.get("action") == "silent" or rule.get("reason") in _PROTECTED | {"simple", "preset", "link_quote", "link_extra", "link_compare", "link_fact"}:
+    if rule.get("custom_rule") or rule.get("action") == "silent" or rule.get("reason") in _PROTECTED | {"simple", "preset", "link_quote", "link_extra", "link_compare", "link_fact"}:
         return False
     mode = options.get("mode")
     return bool(options.get("enabled") and (
@@ -145,7 +158,12 @@ _INTRO = re.compile(
     r"(?:吗|呢|吧|呀|啊|呗|可以吗|谢谢)?")
 
 
-def fallback(text, ctx, rule):
+def fallback(text, ctx, rule, cfg=None):
+    result = _summary(text, ctx, rule)
+    return reply_rules.apply(result, ctx, cfg, text) if cfg and result is not rule else result
+
+
+def _summary(text, ctx, rule):
     """只为本款的概括性提问组合已核实、允许口播的两条规格。"""
     sku = ctx.get("active_sku")
     if (not sku or not ctx.get("confirmed") or rule.get("reason") not in ("no_field", "missing_None")
@@ -178,7 +196,7 @@ def warmable(ctx, cfg):
     for question in questions:
         decision = resolve(question, ctx, cfg)
         if decision.get("reason") == "no_field":
-            decision = fallback(question, ctx, decision)
+            decision = fallback(question, ctx, decision, cfg)
         if decision.get("action") == "answer" and decision["spoken"] not in texts:
             texts.append(decision["spoken"])
     return texts
@@ -203,7 +221,7 @@ class ProductReplies:
         opts = cfg.get("llm") or {}
         data = [store.today(), session, qa.norm(text).casefold().rstrip("? !。"), ctx["active_sku"],
                 ctx.get("mode"), (cfg.get("interaction") or {}).get("revision", 0),
-                [opts.get(k) for k in ("model", "mode", "base_url", "system_prompt", "temperature")]]
+                [opts.get(k) for k in ("model", "mode", "base_url", "system_prompt", "temperature", "thinking")]]
         return hashlib.sha256(json.dumps(data, ensure_ascii=True).encode("ascii")).digest()
 
     def clear(self):

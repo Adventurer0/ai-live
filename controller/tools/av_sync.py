@@ -1,11 +1,12 @@
 """LocalEngine 虚拟摄像头补丁。由 tools/local_engine.py 在启动时加载。
 
-只在已核对的形象上播放原素材中的自然待机片段。说话帧、引擎的遮罩、
-训练素材和脸框均不改写。音频在单调时钟上按样本位置定时提交。
+只在已核对的形象上播放自然待机片段并统一输出绿幕。保留引擎生成的
+人物和原始训练素材。音频在单调时钟上按样本位置定时提交。
 """
 from collections import deque
 import inspect
 import os
+import struct
 import sys
 import threading
 import time
@@ -18,6 +19,7 @@ SAMPLE_RATE = 16000
 BLOCK_SEC = 0.04
 IDLE_RESET = 0.25
 QUIET_SEC = 0.32
+MAX_LATE_SEC = 0.25
 LOG_PATH = os.environ.get("DIGILIVE_AV_LOG", "")
 
 
@@ -116,6 +118,46 @@ def _avatar_id(avatar):
     return ""
 
 
+def _ramp(low, high):
+    t = np.clip((np.arange(256) - low) / (high - low), 0, 1)
+    return np.rint(255 * t * t * (3 - 2 * t)).astype(np.uint8)
+
+
+# 两套原片的幕布饱和度不同。色差确定背景，亮度保护发丝和西装暗边。
+_GREEN_SCREEN = {
+    "model_1206": (_ramp(0, 7), _ramp(12, 17), _ramp(34, 124), _ramp(1, 24), 13),
+    "model_1207": (_ramp(2, 17), _ramp(27, 36), _ramp(36, 150), _ramp(2, 57), 28),
+}
+_NEIGHBORS = np.ones((11, 11), np.uint8)
+
+
+def _solid_green(frame, name):
+    """只对已确认的原片做输出处理，RGB / BGR 通用。背景为纯绿，边缘保留半透明覆盖。"""
+    if name not in _GREEN_SCREEN or frame.dtype != np.uint8 or frame.shape != (1280, 720, 3):
+        return frame
+    # 若输入已切换为其他画面，跳过整帧。两侧和顶部必须仍然是绿幕。
+    border = frame[32:480:32, (32, 687), :].astype(np.int16)
+    if np.count_nonzero(border[..., 1] - np.maximum(border[..., 0], border[..., 2]) >= 12) < 24:
+        return frame
+    import cv2
+    chroma, solid, light, lettering, minimum = _GREEN_SCREEN[name]
+    a, g, b = cv2.split(frame)
+    green = cv2.subtract(g, cv2.max(a, b))
+    # 原片的色度只有半分辨率。弱绿色区域用逐像素亮度区分发丝和发丝间的底色。
+    coverage = cv2.max(cv2.LUT(green, solid), cv2.LUT(g, light))
+    key = cv2.min(cv2.LUT(green, chroma), coverage)
+    # 眼睛和白衬衫上孤立的色度噪声没有相邻幕布，保留其原始像素。
+    nearby = cv2.dilate(cv2.compare(green, minimum, cv2.CMP_GE), _NEIGHBORS)
+    key = cv2.bitwise_and(key, nearby)
+    key = cv2.GaussianBlur(key, (3, 3), .5)
+    # 左上角有原片自带的半透明字标，按当地幕布色差保留细笔画。
+    key[10:25, 6:55] = cv2.LUT(green[10:25, 6:55], lettering)
+    keep = cv2.bitwise_not(key)
+    return cv2.merge([cv2.multiply(a, keep, scale=1 / 255),
+                      cv2.add(cv2.multiply(g, keep, scale=1 / 255), key),
+                      cv2.multiply(b, keep, scale=1 / 255)])
+
+
 def _composite(frame, background, scale, x, y, *, rgb=False, name=""):
     """已知两套素材的绿幕色差相差一倍。按 G - max(R, B) 计算软边，再抑制残绿。"""
     import cv2
@@ -152,6 +194,8 @@ class _ProductVideo:
         self.bus = None
         self.previous = None
         self.broken = False
+        self.green_broken = False
+        self.green_confirmed = False
         tag = os.environ.get("DIGILIVE_PRODUCT_FRAMES", "")
         if not tag or os.name != "nt" or not tag.startswith("DigiLiveFrames") or not tag.isalnum():
             return
@@ -161,17 +205,30 @@ class _ProductVideo:
         except Exception as exc:
             _log(f"背景通道未连接 {type(exc).__name__}")
 
+    def _green(self, frame, avatar):
+        if not self.green_broken and getattr(avatar, "_av_idle", None) is not None:
+            try:
+                name = _avatar_id(avatar)
+                output = _solid_green(frame, name)
+                if output is not frame and not self.green_confirmed:
+                    self.green_confirmed = True
+                    _log(f"{name} 虚拟摄像头纯绿背景已启用 #00FF00")
+                return output, None
+            except Exception as exc:
+                self.green_broken = True
+                _log(f"纯绿背景处理失败，保留原画面 {type(exc).__name__}")
+        return frame, None
+
     def render(self, frame, avatar):
-        import struct
         if self.bus is None or self.broken:
-            return frame, None
+            return self._green(frame, avatar)
         bus = self.bus
         try:
             for _ in range(3):
                 seq, mode, scale, x, y, generation = struct.unpack_from("<6I", bus)
                 if mode != 2:
                     self.previous = None
-                    return frame, None
+                    return self._green(frame, avatar)
                 if seq % 2:
                     time.sleep(.0004)
                     continue
@@ -201,7 +258,6 @@ class _ProductVideo:
             return frame, None
 
     def presented(self, frame_id):
-        import struct
         if frame_id is not None and struct.unpack_from("<I", self.bus, 20)[0] == frame_id[0]:
             generation, seq = frame_id
             struct.pack_into("<I", self.bus, 28, seq)
@@ -252,6 +308,85 @@ class _Schedule:
         self.pending.clear()
         self.next_due = self.last_input = None
         self.generation += 1
+
+    def discard_late(self, now):
+        # 设备重开可能耗时数秒。恢复后只跟随当前画面，不赶播旧声音。
+        while self.pending and self.pending[0][0] < now - MAX_LATE_SEC:
+            self.pending.popleft()
+
+
+class _DeviceWriter:
+    """只由引擎自己的 pyaudio_stream 线程持有。失败时重新枚举设备，限速重试。"""
+    def __init__(self, device, bus):
+        self.device = device
+        self.bus = bus
+        self.manager = self.stream = None
+        self.retry_at = self.log_at = self.failures = 0
+        self.confirmed = False
+        self._report(0)
+
+    def _report(self, since):
+        # 帧通道预留区。0 表示未阻塞，否则为首个未成功写入的单调时间。
+        # 工作台只认自己管理的进程。没有共享内存时不影响独立引擎播放。
+        self.pending_since = since
+        if self.bus is not None:
+            try:
+                struct.pack_into("<QI", self.bus, 48, since, os.getpid())
+            except (BufferError, ValueError, OSError, struct.error):
+                self.bus = None
+
+    def close(self):
+        stream, manager = self.stream, self.manager
+        self.stream = self.manager = None
+        try:
+            if stream is not None:
+                stream.close()
+        except Exception:
+            pass
+        try:
+            if manager is not None:
+                manager.terminate()
+        except Exception:
+            pass
+
+    def write(self, data, valid):
+        if time.monotonic() < self.retry_at:
+            return False
+        if not self.pending_since:
+            self._report(time.monotonic_ns())
+        try:
+            if self.stream is None:
+                import pyaudio
+                self.manager = pyaudio.PyAudio()
+                index = self.device
+                if index is None:
+                    index = self.manager.get_default_output_device_info()["index"]
+                self.stream = self.manager.open(rate=SAMPLE_RATE, channels=1, format=pyaudio.paInt16,
+                                                output=True, output_device_index=index)
+                self.index = index
+            # 打开声卡期间可能发生了打断、停止或换品。
+            if not valid():
+                if not self.failures:
+                    self._report(0)
+                return False
+            self.stream.write(data.tobytes())
+        except Exception as exc:
+            self.failures += 1
+            delay = min(2.0, .1 * 2 ** min(self.failures - 1, 5))
+            if time.monotonic() >= self.log_at:
+                _log(f"声卡输出失败 {type(exc).__name__} errno={getattr(exc, 'errno', None)}，将自动重连")
+                self.log_at = time.monotonic() + 30
+            self.close()
+            self.retry_at = time.monotonic() + delay
+            return False
+        self._report(0)
+        if self.failures:
+            _log(f"声卡输出已恢复，设备 {self.index}，先前连续失败 {self.failures} 次")
+            self.failures = self.retry_at = self.log_at = 0
+        elif not self.confirmed:
+            _log(f"声卡首次写入成功，设备 {self.index}，{SAMPLE_RATE} Hz 单声道")
+        self.confirmed = True
+        return True
 
 
 def _install_avatar(outputs):
@@ -308,6 +443,7 @@ def install():
     original_video = getattr(cls, "push_video_frame", None)
     original_stop = getattr(cls, "stop", None)
     original_start = getattr(cls, "start", None)
+    original_loop = getattr(cls, "_play_audio_loop", None)
     outputs = weakref.WeakValueDictionary()
 
     def init(self, *args, **kwargs):
@@ -316,6 +452,11 @@ def install():
         self._av_schedule = _Schedule()
         self._av_background = _ProductVideo()
         self._av_voice = _VoiceClock()
+        self._av_direct = (callable(original_loop) and callable(original_start)
+                           and callable(original_stop) and all(hasattr(self, attr) for attr in
+                           ("audio_output_device", "_audio_queue", "_audio_thread", "_quit_event")))
+        if self._av_direct:
+            self._av_voice.last_sound = float("-inf")
         self._av_quit = threading.Event()
         self._av_sent = self._av_total = self._av_count = 0
         self._av_index = self._av_clip = 0
@@ -340,16 +481,44 @@ def install():
                 self._av_quit = threading.Event()
                 self._av_thread = None
                 self._av_voice = _VoiceClock()
+                if self._av_direct:
+                    self._av_voice.last_sound = float("-inf")
         return original_start(self, *args, **kwargs)
 
     def stop(self, *args, **kwargs):
         clear(self, stopping=True)
         return original_stop(self, *args, **kwargs)
 
-    def pump(self, quit_event):
+    def device_loop(self):
+        if not getattr(self, "_av_direct", False):
+            return original_loop(self)
+        # 原版有第二个阻塞队列，write 异常会让唯一的消费者退出。
+        # 直接消费已定时的样本，写成功后才推进口型时钟。
+        writer = _DeviceWriter(self.audio_output_device, self._av_background.bus)
+        _log("声卡自动重连已启用")
+        try:
+            pump(self, self._av_quit, writer, self._quit_event)
+        finally:
+            writer.close()
+
+    def pump(self, quit_event, writer=None, engine_quit=None):
         schedule = self._av_schedule
-        while not quit_event.is_set():
+        silence = np.zeros(SAMPLE_RATE // 100, dtype=np.int16) if writer else None
+        notify_error = False
+
+        def stopping():
+            return quit_event.is_set() or (engine_quit is not None and engine_quit.is_set())
+
+        while not stopping():
+            # 启动或断线后用 10 毫秒静音预热。在暂停期间也能重连，不动嘴、不计入讲稿。
+            if (writer and writer.stream is None and time.monotonic() >= writer.retry_at
+                    and (not writer.failures or not schedule.pending)):
+                writer.write(silence, lambda: not stopping())
             with self._av_cv:
+                if stopping():
+                    break
+                if writer:
+                    schedule.discard_late(time.monotonic())
                 if not schedule.pending:
                     self._av_cv.wait(0.25)
                     continue
@@ -361,17 +530,34 @@ def install():
                 schedule.pending.popleft()
                 epoch = schedule.generation
             # 不在持锁时调用声卡。清理只影响尚未交付的块，不能召回设备已收到的音频。
-            if quit_event.is_set() or epoch != schedule.generation:
+            if stopping() or epoch != schedule.generation:
                 continue
-            try:
-                original_audio(self, data, *event_arg)
-            except Exception as exc:
-                _log(f"音频提交失败 {type(exc).__name__} {exc}")
-                continue
+            if writer:
+                def valid():
+                    return (not stopping() and epoch == schedule.generation
+                            and time.monotonic() - due <= MAX_LATE_SEC)
+                if not writer.write(data, valid):
+                    continue
+            else:
+                try:
+                    original_audio(self, data, *event_arg)
+                except Exception as exc:
+                    _log(f"音频提交失败 {type(exc).__name__} {exc}")
+                    continue
             with self._av_cv:
-                if epoch == schedule.generation:
-                    self._av_sent += len(data)
-                    self._av_voice.observe(time.monotonic(), data)
+                if stopping() or epoch != schedule.generation:
+                    continue
+                self._av_sent += len(data)
+                delivered = time.monotonic()
+                if not writer or delivered - due <= MAX_LATE_SEC:
+                    self._av_voice.observe(delivered, data)
+            if writer:
+                try:
+                    self.parent.notify(None)
+                except Exception as exc:
+                    if not notify_error:
+                        _log(f"音频事件通知失败 {type(exc).__name__}")
+                        notify_error = True
 
     def audio(self, frame, *args, **kwargs):
         if frame is None:
@@ -382,11 +568,14 @@ def install():
         with self._av_cv:
             if self._av_quit.is_set():
                 return
-            if self._av_thread is None:
+            if not self._av_direct and self._av_thread is None:
                 self._av_thread = threading.Thread(target=pump, args=(self, self._av_quit),
                                                    daemon=True, name="virtualcam-audio")
                 self._av_thread.start()
-            start = self._av_schedule.append(time.monotonic(), data)
+            now = time.monotonic()
+            if self._av_direct:
+                self._av_schedule.discard_late(now)
+            start = self._av_schedule.append(now, data)
             self._av_total += len(data)
             if start:
                 self._av_count += 1
@@ -415,7 +604,7 @@ def install():
                 else:
                     kwargs["frame"] = selected.copy()
         mix = self._av_background
-        if mix.bus is None or not isinstance(original, np.ndarray) or original.shape != (1280, 720, 3):
+        if not isinstance(original, np.ndarray) or original.shape != (1280, 720, 3):
             return original_video(self, *args, **kwargs)
         rendered, generation = mix.render(args[0] if args else kwargs["frame"], avatar)
         if args:
@@ -429,6 +618,8 @@ def install():
     cls.__init__ = init
     cls._av_clear = clear
     cls.push_audio_frame = audio
+    if callable(original_loop):
+        cls._play_audio_loop = device_loop
     if original_stop:
         cls.stop = stop
     if original_start:

@@ -100,15 +100,35 @@
     return t.length<=180?t:'';
   }
   function priceFields(text){
-    const values=[...text.matchAll(/[¥￥]\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\s*(\.\d{1,2}))?(?![\d.])/g)]
-      .map(m=>m[1].replace(/,/g,'')+(m[2]||''));
-    const prices=[...new Set(values)];
+    const values=[...text.matchAll(/(?:(券后(?:价|到手价)?|用券后|领券后|原价|划线价|优惠券|减)\s*:?\s*[¥￥]?|[¥￥])\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\s*(\.\d{1,2}))?(?![\d.])/g)]
+      .map(m=>({label:m[1]||'',amount:m[2].replace(/,/g,'')+(m[3]||'')}));
+    const prices=[...new Map(values.map(v=>[+v.amount,v.amount])).values()];
+    const unknown={price:'',priceKind:'unknown',originalPrice:''};
+    if(!prices.length || prices.length>3)return unknown;
+    const from=/[¥￥]\s*[\d,.]+\s*(?:元\s*)?起|起售|起价|[¥￥]\s*[\d,.]+\s*[-~至–—]\s*[¥￥]?\s*\d/.test(text);
+    if(from)return {price:prices.slice().sort((a,b)=>a-b)[0],priceKind:'from',originalPrice:''};
+    const coupon=values.filter(v=>/券后/.test(v.label));
+    const deductions=values.filter(v=>/^(优惠券|减)$/.test(v.label));
+    const other=values.filter(v=>!deductions.includes(v) && !coupon.includes(v));
+    const base=other[0]?.amount, net=coupon[0]?.amount;
+    const cents=n=>Math.round(+n*100);
+    if(coupon.length || deductions.length){
+      if(coupon.length>1||deductions.length>1||other.length>1)return unknown;
+      if(!base && net && !deductions.length)return {price:net,priceKind:'coupon',originalPrice:''};
+      if(!base)return unknown;
+      const after=deductions.length ? cents(base)-cents(deductions[0].amount) : cents(net);
+      if(!deductions.length && +net>+base)return {price:base,priceKind:'pair',originalPrice:net};
+      if(!(after>0 && after<cents(base)) || net && after!==cents(net) || deductions.length && /满\s*[¥￥]?\s*\d/.test(text))return unknown;
+      // 只看见面额时，计算结果还需要操作员核对领券条件。
+      return {price:net||String(after/100),priceKind:net?'coupon':'pair',originalPrice:base};
+    }
     const promo=/活动价|优惠价|直播价|到手价/.test(text);
-    const from=/[¥￥]\s*[\d,.]+\s*(?:元\s*)?起|起售|起价/.test(text);
-    const ambiguous=prices.length!==1 && !(prices.length===2 && promo && +prices[0]<+prices[1]);
-    const price=ambiguous?'':prices[0];
-    const priceKind=ambiguous?'unknown':from?'from':promo?'promotion':'fixed';
-    return {price,priceKind,originalPrice:priceKind==='promotion' && prices.length===2?prices[1]:''};
+    if(prices.length===1)return {price:prices[0],priceKind:promo?'promotion':'fixed',originalPrice:''};
+    if(prices.length!==2)return unknown;
+    // 两个没有明确含义的数字仅作核价依据，不能直接把较低的金额当成成交价。
+    const [low,high]=prices.slice().sort((a,b)=>a-b);
+    const sale=promo && !/券/.test(text) && prices[0]===low;
+    return {price:low,priceKind:sale?'promotion':'pair',originalPrice:high};
   }
   function texts(node,visit){
     // 只用页面公开呈现的文字节点，兼容序号、标题和 ID 没有独立标签的货架。
@@ -251,6 +271,7 @@
       all.find(r=>r.active)?.number !== command.previous) return {error:'changed'};
   const chosen = all.find(r=>r.number===command.target);
   if (!chosen || chosen.active || !chosen.canStart || !visible(chosen.button) ||
+      (chosen.priceKind==='pair' && command.confirmedPair!==chosen.number) ||
       document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]:not([aria-hidden="true"])'))
     return {error:'blocked'};
   // 单次操作。调用者必须重新读取状态并核对整张表，不能把 clicked 视为切卡成功。

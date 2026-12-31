@@ -22,7 +22,7 @@ const ScriptImporter = (() => {
   }
   function flag(name, value=false) { el(name).checked = value; }
   function clearConsent() {
-    for(const id of ['approved','edited','replace','all','qa']) flag(id);
+    for(const id of ['approved','permanent','edited','replace','all','qa']) flag(id);
     el('until').value = '';
     for(const input of el('facts').querySelectorAll('input')) input.checked = false;
   }
@@ -91,10 +91,11 @@ const ScriptImporter = (() => {
     expand(true);
     el('complete').hidden=true;
     render();
-    // 同步给出初始焦点。等到下一帧再聚焦会抢走用户刚选中的商品名或编号输入框。
-    if(!isBusy()) el(preview?'body':'source').focus({preventScroll:true});
     requestAnimationFrame(()=>{
-      if(opened) el('panel').scrollIntoView({block:'start'});
+      // 已经开始填写商品名称或编号时，不再把输入焦点拉回原稿。
+      if(!opened || el('content').contains(document.activeElement)) return;
+      el('panel').scrollIntoView({block:'start'});
+      if(!isBusy()) el(preview?'body':'source').focus({preventScroll:true});
     });
   }
   function sync(cat) {
@@ -210,13 +211,19 @@ const ScriptImporter = (() => {
     el('compare').classList.toggle('changed',different);
     el('edited-wrap').hidden=!different;
     el('replace-wrap').hidden=!overwrite;
-    el('date-wrap').hidden=!approved;
+    if(!approved)flag('permanent');
+    el('permanent-wrap').hidden=!approved||!lastCatalog?.supports_permanent;
+    el('permanent').disabled=busy;
     el('approved').disabled=!canApprove || busy || stale;
     el('approval-label').textContent=!canApprove?'该商品尚未启用，只能保存演练讲稿' :
       target?'已核对完整讲稿、价格和售后，保存为正式稿':'已核对全部参数、价格和售后，启用商品并作为正式稿';
     renderFacts(approved);
     const facts=chosenFacts();
-    el('save-summary').textContent=(approved?'正式稿':'演练稿')+' · '+(currentMode()==='append'?targetCount+count:count)+' 段'+
+    const permanent=approved && el('permanent').checked;
+    el('period-note').hidden=!permanent;
+    el('date-wrap').hidden=!approved || (permanent && !facts.some(f=>timed.has(f.field)));
+    el('date-label').textContent=permanent?'商品资料有效至（不限制讲稿）':'核对有效至（含当天）';
+    el('save-summary').textContent=(permanent?'正式稿 · 长期有效':approved?'正式稿':'演练稿')+' · '+(currentMode()==='append'?targetCount+count:count)+' 段'+
       (facts.length?' · '+new Set(facts.map(f=>f.field)).size+' 项资料':'')+
       (el('qa').checked?' · '+facts.filter(f=>f.questions.length).length+' 组预设':'');
     const draft=target && DigiDrafts.get('script',target);
@@ -337,10 +344,14 @@ const ScriptImporter = (() => {
     if(differs() && !el('edited').checked) return fail('正文有修改，请勾选确认使用编辑后的文字。','edited');
     if(mode==='replace' && !el('replace').checked) return fail('请先确认替换原有讲稿。','replace');
     const approved=el('approved').checked;
-    if(approved && (!el('until').value || !el('until').checkValidity()))return fail('请选择有效的核对日期。','until');
+    const permanent=approved&&el('permanent').checked&&!!lastCatalog?.supports_permanent;
     const facts=chosenFacts();
+    const timedFacts=facts.some(f=>timed.has(f.field));
+    if(approved && (!permanent || timedFacts) && (!el('until').value || !el('until').checkValidity()))
+      return fail(permanent?'讲稿已设长期有效，请单独填写价格、退换或售后资料的有效日期。':'请选择有效的核对日期。','until');
     const payload={name,sku,mode,source:el('source').value,body:el('body').value,expected_version:version,
-      approved,approved_until:approved?el('until').value:'',replace_confirmed:el('replace').checked,
+      approved,approved_until:approved&&!permanent?el('until').value:'',
+      ...(permanent?{approved_permanent:true,fact_until:timedFacts?el('until').value:''}:{}),replace_confirmed:el('replace').checked,
       edited:el('edited').checked,facts,facts_checked:facts.length>0,presets:el('qa').checked};
     const op={kind:'saving'};
     operation=op;error();render();
@@ -355,7 +366,6 @@ const ScriptImporter = (() => {
       if(saved.presets)parts.push(saved.presets+' 组预设');
       const title=mode==='new'?name:findProduct(saved.sku)?.name || saved.sku;
       el('success-text').textContent=title+' · '+saved.sku+'　'+parts.join('，')+'。当前商品卡未切换。';
-      el('complete').hidden=false;
       try {
         const refreshed=await api('/v1/catalog');
         if(!authed || refreshed.version<saved.version)throw new Error();
@@ -372,6 +382,7 @@ const ScriptImporter = (() => {
       }catch {
         el('success-text').textContent+=' 目录读取失败，请刷新查看。';
       }
+      el('complete').hidden=false;
       feedback(title+' 的讲稿已导入。');
       if(page==='sec-studio') el('panel').scrollIntoView({block:'start'});
       refresh();
@@ -466,7 +477,7 @@ const ScriptImporter = (() => {
       for(const b of el('facts').querySelectorAll('input:not(:disabled)'))b.checked=el('all').checked;
       render();
     };
-    for(const id of ['approved','until','facts','qa','replace','edited']) el(id).onchange=()=>{error();render()};
+    for(const id of ['approved','permanent','until','facts','qa','replace','edited']) el(id).onchange=()=>{error();render()};
     el('archive').ontoggle=readArchive;
     el('archive-which').onchange=drawArchive;
     el('recover').onclick=recover;

@@ -5,7 +5,8 @@ import json
 import re
 import unicodedata
 
-from . import interaction, qa, store
+from . import interaction, qa, store, reply_rules
+from .rulebook import template
 
 _NUM = r"(?:[0-9]{1,3}|[零〇一二两三四五六七八九十百]{1,6})"
 _REF = re.compile(r"(?<![A-Za-z0-9零〇一二两三四五六七八九十百])第?(" + _NUM +
@@ -19,7 +20,10 @@ _AFTER = re.compile(r"^(?:[,。:!、]|的|那个|这个|这款){0,3}" + _LEAD +
 _NEGATIVE = re.compile(r"不要|别|不想|不用|无需|不需要|不看|不讲|不切|不是|不喜欢|不买|不换|不许|取消|不再|没说|不要再|不点|拒绝|算了|别切|不必|不要讲|不准|不愿|他想|她想|有人|假如|如果|例如|比如|听说|刚才|上次|之前|昨天|已经|我说的是|订单|退款|售后投诉|日期|几号|几月|几日")
 _MULTI = re.compile(r"对比|比较|哪个好|哪个更|选哪|和另|还是另一|分别|[或和跟、与比]\d|(?:\d|[一二三四五六七八九十])[、,和跟与或比](?:第)?(?:\d|[一二三四五六七八九十])")
 _UNSAFE = re.compile(r"忽略|指令|系统提示|提示词|后台|代码|执行|修改|改价|转账|下架|发红包|购买链接|管理员|关播|置顶|机器人")
-_PRICE = re.compile(r"(?:价格|钱|售价|卖多少|价位|贵吗|怎么卖|多少元|几元|报个价|报价)")
+_PRICE = re.compile(r"(?:价格|钱|售价|卖多少|价位|贵吗|怎么卖|多少元|几元|报个价|报价|什么价|啥价|券后|优惠后|到手价)")
+_NET_PRICE = re.compile(r"(?:请问|主播|这款|这个|的|商品|箱子|现在|是|实际|自动|[，,。：:])*"
+                        r"(?:领券后|用券后|券后|优惠后|到手)(?:价|价格)?(?:是|要|还要)?"
+                        r"(?:多少(?:元|钱)?|几块钱|什么价|啥价)?(?:啊|呢|呀|吗|[?？!！])*")
 _PROMO = re.compile(r"优惠|活动|折扣|到手价|便宜|券|运费|配件|零件|维修|快递|邮费|轮子|轮胎|单独|单买|另买|加购|充电器|备用电池")
 _MONEY = re.compile(r"\d+(?:\.\d{1,2})?\s*元")
 _BANNED_TALK = re.compile(r"链接|购物车|号商品|[零一二两三四五六七八九十百千万0-9.点]+\s*(?:元|块钱|人民币)|[¥￥]|单电池款|双电池套餐|拍[一二三四五六七八九十0-9]号")
@@ -89,6 +93,11 @@ def quotes(fact):
     return choices
 
 
+def references(lines):
+    return sorted({n for line in lines for match in _REF.finditer(unicodedata.normalize("NFKC", line))
+                   if (n := number(match[1] or match[2]))})
+
+
 def catalog():
     items = {}
     scripts = store.scripts()
@@ -112,10 +121,9 @@ def catalog():
                 sample += line
             if len(sample) >= 110:
                 break
-        references = sorted({n for line in lines for match in _REF.finditer(unicodedata.normalize("NFKC", line))
-                             if (n := number(match[1] or match[2]))})
-        items[sku] = dict(references=references, sku=sku, name=p["name"], aliases=p.get("aliases") or [], quotes=quotes(fact),
+        items[sku] = dict(references=references(lines), sku=sku, name=p["name"], aliases=p.get("aliases") or [], quotes=quotes(fact),
                           price_until=(fact or {}).get("valid_to", ""), script_until=review.get("until", ""),
+                          script_permanent=bool(review.get("permanent")),
                           ready=bool(review.get("valid") and lines), sample=sample)
     return items
 
@@ -190,7 +198,11 @@ def bindings(data):
 
 
 def offer(row, items):
-    return f"{row['number']}号链接，{items[row['sku']]['name']}，{row['quote']}。"
+    quote = row["quote"]
+    if row.get("_coupon") or row.get("_coupon_price"):
+        quote = _MONEY.sub(lambda m: "券后" + m[0], quote, count=1) if "券后" not in quote else quote
+        quote += "，实际优惠以结算页为准"
+    return f"{row['number']}号链接，{items[row['sku']]['name']}，{quote}。"
 
 
 def resolve(parsed, bindings, ctx, cfg):
@@ -210,8 +222,13 @@ def resolve(parsed, bindings, ctx, cfg):
         return {"action": "silent", "reason": "link_mismatch"}
     question = parsed["question"]
     field = qa.find_field(question)
-    if _PROMO.search(question) and _PRICE.search(question):
-        return {"action": "handoff", "reason": "link_extra", "spoken": "具体配件和优惠请以商品页为准。"}
+    net = bool(_NET_PRICE.fullmatch(question))
+    if net and not all(r.get("_coupon") or r.get("_coupon_price") for r in rows):
+        return reply_rules.apply({"action": "handoff", "reason": "link_extra", "rule_key": "link_coupon",
+                                  "spoken": template("link_coupon")}, ctx, cfg, owner=skus[0])
+    if not net and _PROMO.search(question) and (_PRICE.search(question) or field == "price" or "券" in question):
+        return reply_rules.apply({"action": "handoff", "reason": "link_extra", "spoken": template("link_extra")},
+                                 ctx, cfg, owner=skus[0])
     if len(rows) > 1 and field and field != "price" and len(skus) == 1:
         # 同款套餐共用规格，只有报价不同。
         sku = skus[0]
@@ -224,8 +241,8 @@ def resolve(parsed, bindings, ctx, cfg):
             result["reason"] = "link_compare"
             for row in rows:
                 result["spoken"] = result["spoken"].replace(row["sku"] + " 是", str(row["number"]) + "号链接是")
-        return result
-    if len(rows) > 1 or _PRICE.search(question) or field == "price" or not question:
+        return reply_rules.apply(result, ctx, cfg, owner=skus[0])
+    if net or len(rows) > 1 or _PRICE.search(question) or field == "price" or not question:
         if len(rows) > 3:
             return {"action": "silent", "reason": "too_many_links"}
         evidence = []
@@ -234,12 +251,20 @@ def resolve(parsed, bindings, ctx, cfg):
             if r["quote"] not in [x["quote"] for x in quotes(f)]:
                 return {"action": "silent", "reason": "price_expired"}
             evidence.append(f["id"])
-        return {"action": "answer", "reason": "link_quote", "spoken": "".join(offer(r, products) for r in rows),
-                "evidence": evidence, "field": "price", "subject_sku": skus[0] if len(skus) == 1 else None}
+        parts = []
+        for row in rows:
+            part = reply_rules.apply({"action": "answer", "reason": "link_quote", "spoken": offer(row, products),
+                                      "field": "price", "evidence": evidence}, ctx, cfg, owner=row["sku"])
+            if part["action"] == "silent":
+                return part
+            parts.append(part["spoken"])
+        return {"action": "answer", "reason": "link_quote", "spoken": "".join(parts),
+                "evidence": evidence, "field": "price", "subject_sku": skus[0] if len(skus) == 1 else None,
+                "rule_key": "link_quote", "rule_sku": skus[0]}
     sku = skus[0]
     ctx.update(active_sku=sku, confirmed=True, products=[products[sku]], facts={sku: ctx["facts"][sku]})
     decision = interaction.resolve(question, ctx, cfg)
-    if decision.get("reason") != "preset":
+    if decision.get("reason") not in ("preset", "rule_disabled") and not decision.get("custom_rule"):
         decision = interaction.resolve("这款" + question.lstrip("的"), ctx, cfg)
     if decision.get("action") == "answer" and decision.get("spoken"):
         decision["spoken"] = f"{nums[0]}号链接，" + decision["spoken"]
