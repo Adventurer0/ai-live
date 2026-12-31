@@ -721,6 +721,40 @@
   </section>
 
   <section id="sec-avatar" class="wide">
+    <div class="row between lab-nav">
+      <div><strong>口型模型试验</strong><p class="hint">FeatherTalk · MuseTalk 1.5 · Ultralight</p></div>
+      <button class="primary" id="lab-open" aria-expanded="false" aria-controls="lab-panel">试用三种模型</button>
+    </div>
+    <article id="lab-panel" hidden>
+      <fieldset id="lab-options"><legend>选择口型模型</legend>
+        <label><input name="lab-kind" type="radio" value="feathertalk" checked> FeatherTalk<small>为这个人物单独训练 · 144 像素</small></label>
+        <label><input name="lab-kind" type="radio" value="musetalk15"> MuseTalk 1.5<small>直接试口型 · 256 像素</small></label>
+        <label><input name="lab-kind" type="radio" value="ultralight"> Ultralight<small>轻量人物训练 · 160 像素</small></label>
+      </fieldset>
+      <p id="lab-hint" class="hint"></p>
+      <form id="lab-form" class="grid2">
+        <label>人物来源<select id="lab-base"><option value="">上传新的视频</option></select></label>
+        <label id="lab-new-name">人物名称（方便找回，可留空）<input id="lab-name" maxlength="48" placeholder="例如 主播小林"></label>
+        <label id="lab-source-wrap">正脸视频（小于 500 MB）<input id="lab-source" type="file" accept="video/*"></label>
+        <label id="lab-rounds">训练轮数（轮数越多耗时越长）<select id="lab-epochs">
+          <option value="10">10 轮 · 检查流程</option><option value="60" selected>60 轮 · 初次试用</option>
+          <option value="120">120 轮 · 细化</option><option value="200">200 轮 · 长时间训练</option>
+        </select></label>
+        <label><span id="lab-drive-label">试音（可选，取前 15 秒）</span><input id="lab-drive" type="file" accept="audio/*,.mp4,.mov"></label>
+        <div class="row"><button class="primary" id="lab-submit" type="submit">训练并生成预览</button>
+          <span class="hint" id="lab-state" role="status"></span></div>
+      </form>
+      <p class="hint">视频和声音只在本机处理。试验会占用显卡，请避开直播。只生成本地预览，默认静音，不会更换直播人物或开始排播。</p>
+      <div class="row between"><h3>本机试验记录</h3><button id="lab-refresh">刷新记录</button></div>
+      <div id="lab-results">
+        <div id="lab-list"></div>
+        <div id="lab-view" hidden>
+          <div class="row between"><b id="lab-now"></b><button id="lab-close">关闭预览</button></div>
+          <video controls muted playsinline preload="metadata" id="lab-video"></video>
+          <div class="row between"><span class="hint">视频自带试音，可手动开启声音</span><a id="lab-download" download>保存视频</a></div>
+        </div>
+      </div>
+    </article>
     <article id="standard-avatar" hidden>
       <h2 data-icon="camera">使用自己的数字人引擎</h2>
       <p>独立工作台自带语音播放和单独的商品背景窗口。需要人物画面时，请准备与 LiveTalking 兼容的本机引擎和已获授权的形象。</p>

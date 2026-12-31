@@ -232,6 +232,30 @@ td button { font-size:12px; padding:4px 9px; margin:1px 2px }
 .avatar-job.error { --meter:var(--bad); border-color:#65393d }
 .job-error,.avatar-job.error .job-detail span { color:var(--bad) }
 #avatar-upload .avatar-job { --meter:#94c2ff }
+.lab-nav { padding:14px 18px; border:1px solid #286953; border-radius:12px; background:#122621; margin:0 0 16px }
+.lab-nav p { margin:2px 0 0 }
+#lab-panel { border-bottom:1px solid var(--line); padding-bottom:24px; margin-bottom:24px }
+#lab-options { margin:0; padding:0; border:0; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; min-width:0 }
+#lab-options legend { font-weight:600; padding:6px 0 12px }
+#lab-options label { padding:14px; background:var(--bg); border:1px solid var(--line); border-radius:10px; font-size:15px; color:var(--ink); cursor:pointer }
+#lab-options input { width:16px; margin:0 4px 0 0; vertical-align:middle; accent-color:var(--accent) }
+#lab-options label:has(:checked) { border-color:var(--accent); color:var(--accent); background:#132e28 }
+#lab-options small { display:block; margin-top:6px; color:var(--muted) }
+#lab-panel .hint { line-height:1.65; overflow-wrap:anywhere }
+#lab-hint,#lab-form { margin:16px 0 }
+#lab-form .row { align-self:end; margin:0 }
+#lab-form label { min-width:0 }
+#lab-list { overflow:auto; max-height:580px; min-width:0 }
+#lab-results:has(#lab-view:not([hidden])) { display:grid; grid-template-columns:minmax(0,1fr) minmax(300px,38%); gap:18px }
+#lab-view { overflow-wrap:anywhere; min-width:0 }
+#lab-video { width:100%; max-height:440px; border-radius:10px; background:#06090d }
+#lab-download { color:var(--accent) }
+#lab-panel .avatar-job .row { margin-bottom:0 }
+#lab-panel .avatar-job.selected { border-color:var(--accent) }
+@media(max-width:950px) {
+  #lab-options,#lab-results:has(#lab-view:not([hidden])) { grid-template-columns:minmax(0,1fr) }
+  #lab-view { grid-row:1 }
+}
 .modal,#login { position:fixed; inset:0; z-index:30; display:grid; place-items:center; overflow:auto; padding:20px; background:#070b10ce }
 .modal-card,#login .card { background:var(--panel); border:1px solid #343b46; border-radius:18px; padding:30px; width:min(760px,100%); max-height:88vh; overflow:auto }
 .modal-card .row { margin:0 }

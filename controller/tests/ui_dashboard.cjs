@@ -26,6 +26,7 @@ async function run(browser) {
   const routes = {
     '/v1/catalog':{products:['A09','A11'].map(sku=>({sku,name:'测试商品',facts:[]})),scripts:[],version:1},
     '/v1/config':{voices:[],avatars:[],llm:{},tts:{}}, '/v1/avatars/tasks':{tasks:[]},
+    '/v1/avatars/trial':{models:{feathertalk:true,musetalk15:true,ultralight:true},jobs:[]},
     '/v1/utterances':{utterances:[]},'/v1/audit':{audit:[]},
   };
   page.on('pageerror',e=>errors.push(e.message));
@@ -35,6 +36,14 @@ async function run(browser) {
       return route.fulfill({path:path.join(__dirname,'../static',path.basename(key))});
     }
     requests.push(key);
+    if(key==='/v1/avatars/trial' && req.method()==='POST'){
+      assert.match(req.postDataBuffer().toString(),/musetalk15/);
+      const record={name:'演示人物',model:'musetalk15',progress:50,message:'生成口型',start_time:1798701257,
+        id:'f'.repeat(32),base:'',status:'running'};
+      routes[key].jobs=[record];
+      return route.fulfill({status:202,json:{ok:true,id:record.id}});
+    }
+    if(key.startsWith('/v1/avatars/trial/') && key.endsWith('.mp4'))return route.fulfill({status:200,contentType:'video/mp4',body:'mock'});
     if (key==='/v1/avatars/tasks' && jobFail)
       return route.fulfill({status:503,json:{error:'引擎离线'}});
     if (key==='/v1/avatars/generate') {
@@ -375,6 +384,33 @@ async function run(browser) {
   await page.waitForSelector('.avatar-job.complete progress[value="100"]');
   assert.ok(await page.isEnabled('#btn-engine-restart'));
   await page.waitForSelector('[data-avatar="sample_host"]');
+  await page.click('#lab-open');
+  await page.waitForSelector('#lab-submit:enabled');
+  await page.check('[name="lab-kind"][value="ultralight"]');
+  assert.ok(await page.isVisible('#lab-rounds'));
+  await page.check('[name="lab-kind"][value="musetalk15"]');
+  assert.ok(await page.isHidden('#lab-rounds'));
+  await page.setInputFiles('#lab-source',{name:'trial.mp4',mimeType:'video/mp4',buffer:Buffer.alloc(100)});
+  sample.state.playout.paused=true;
+  await Promise.all([page.waitForResponse(r=>r.url().endsWith('/v1/dashboard')),page.click('#btn-refresh')]);
+  await page.click('#lab-submit');
+  await page.waitForSelector('#lab-list progress[value="50"]');
+  const job=routes['/v1/avatars/trial'].jobs[0];
+  Object.assign(job,{status:'completed',progress:100,seconds:6,message:'预览已生成'});
+  await page.click('#lab-refresh');
+  await page.click('#lab-list [data-op="play"]');
+  assert.ok(await page.locator('#lab-video').evaluate(v=>v.muted && v.paused));
+  await page.click('#lab-list [data-op="reuse"]');
+  assert.equal(await page.inputValue('#lab-base'),job.id);
+  assert.ok(await page.isHidden('#lab-source'));
+  await page.click('#lab-submit');
+  assert.match(await page.innerText('#lab-state'),/试音文件/);
+  if(process.env.UI_SHOTS)await page.screenshot({path:path.join(process.env.UI_SHOTS,'lab.png')});
+  await page.setViewportSize({width:390,height:820});
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  await page.setViewportSize({width:1360,height:820});
+  await page.click('#lab-open');
+  assert.ok(await page.isHidden('#lab-panel'));
   assert.equal(uploads,1);
   assert.ok(!writes.some(([key])=>['/v1/avatars/select','/v1/engine/restart'].includes(key)));
   for (const width of [1360,390]) {

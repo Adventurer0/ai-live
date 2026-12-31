@@ -65,6 +65,7 @@ const AvatarJobs = (() => {
   }
   async function poll(force=false) {
     if (!authed || page!=='sec-avatar') return;
+    TrialPanel.refresh(force);
     if (busy) {retry ||= force;return}
     if (!force && !active.size && !waiting && Date.now()-lastRead<8000) return;
     const version=session;
@@ -108,7 +109,7 @@ const AvatarJobs = (() => {
     const select=$('avatar-model');
     for (const o of select.options) {
       o.disabled=!!limits[o.value];
-      o.textContent=labels[o.value]+(o.disabled?'（当前不可用）':'');
+      o.textContent=labels[o.value]+(o.disabled?(o.value==='musetalk'?'（请用上方试验）':'（当前不可用）'):'');
     }
     if (select.selectedOptions[0]?.disabled) select.value='wav2lip';
     $('avatar-model-note').textContent=limits.musetalk ||
@@ -180,16 +181,177 @@ const AvatarJobs = (() => {
     }
   }
   function reset() {
+    TrialPanel.reset();
     session++;request?.abort();waiting=null;active.clear();lastRead=0;lastView='';
     restartGuard();
     $('avatar-tasks-body').replaceChildren();$('avatar-upload').hidden=true;
     $('avatar-poll').textContent='';report('');
   }
   function mount() {
+    TrialPanel.mount();
     $('avatar-form').onsubmit=submit;
     $('avatar-model').onchange=modelChanged;
     $('avatar-jump').onclick=()=>$('avatar-jobs').scrollIntoView({block:'center'});
     $('avatar-refresh-jobs').onclick=()=>poll(true);
   }
   return {mount,reset,poll,models};
+})();
+
+const TrialPanel=(()=>{
+  const titles={feathertalk:'FeatherTalk',musetalk15:'MuseTalk 1.5',ultralight:'Ultralight'};
+  const stages={running:'处理中',queued:'等待中',completed:'已完成',failed:'失败',canceled:'已取消'};
+  let jobs=[],models={},busy=false,pending=null,reading=false,again=false,playing='',last='',generation=0;
+  const model=()=>document.querySelector('[name="lab-kind"]:checked').value;
+  const live=()=>jobs.some(j=>['queued','running','canceling'].includes(j.status));
+  function note(msg,bad=false) {
+    $('lab-state').textContent=msg;
+    $('lab-state').classList.toggle('job-error',bad);
+  }
+  function closeVideo(){
+    const video=$('lab-video');
+    if(video.hasAttribute('src')) {video.pause();video.removeAttribute('src');video.load()}
+    $('lab-view').hidden=true;
+    playing='';
+    $('lab-list').querySelector('.selected')?.classList.remove('selected');
+  }
+  function controls() {
+    const kind=model(), muse=kind==='musetalk15', select=$('lab-base'), old=select.value;
+    const ready=jobs.filter(j=>j.model===kind && !j.base && j.status==='completed');
+    const choices=ready.map(j=>j.id).join('/')+kind;
+    if (select.dataset.ids!==choices) {
+      select.dataset.ids=choices;
+      select.replaceChildren(new Option('上传新的视频',''));
+      ready.forEach(j=>select.add(new Option(j.name+' · '+new Date(j.start_time*1000).toLocaleString(),j.id)));
+      if(ready.some(j=>j.id===old)) select.value=old;
+    }
+    const reuse=!!select.value;
+    $('lab-new-name').hidden=$('lab-source-wrap').hidden=reuse;
+    $('lab-rounds').hidden=reuse||muse;
+    $('lab-drive-label').textContent=reuse?'新的试音文件（必填，取前 15 秒）':'试音文件（可选，取前 15 秒）';
+    $('lab-hint').textContent=!models[kind]?'当前环境未就绪。请先按《桌面工作台》的模型试验安装说明配置本机环境。':
+      reuse?'复用已保存的人物和模型。选择新的 WAV、MP3 或有声视频即可重做口型。':
+      (muse?'使用已训练的通用模型，读取前 18 秒正脸画面。无声视频需要另选一段试音。':
+       '用带清晰人声的正脸视频单独训练，建议 3–5 分钟，最多读取前 5 分钟。短片适合先试流程。')+
+       ' 不选试音时，会取原声中的一段驱动开头画面，最长 6 秒。';
+    $('lab-submit').disabled=busy||live()||!models[kind];
+    $('lab-submit').textContent=busy?'正在上传…':live()?'试验进行中':reuse?'换声音生成预览':muse?'生成口型预览':'训练并生成预览';
+  }
+  function draw(){
+    controls();
+    if (playing && !jobs.some(j=>j.id===playing)) closeVideo();
+    const html=jobs.map(j=>{
+      const ready=j.status==='completed',failed=j.status==='failed';
+      const desc=[titles[j.model],j.base?'换声试验':j.model==='musetalk15'?'免训练':j.epochs+' 轮',new Date(j.start_time*1000).toLocaleString()];
+      if (ready) desc.push(j.seconds+' 秒');
+      const button=(op,title,primary=false)=>'<button '+(primary?'class="primary" ':'')+'data-op="'+op+'">'+title+'</button>';
+      const actions=ready?button('play','查看预览',true)+button('reuse','换声音再试'): '';
+      return '<div data-job="'+esc(j.id)+'" class="avatar-job '+(failed?'error ':'')+(j.id===playing?'selected':'')+'">'+
+        '<div class="job-label"><strong>'+esc(j.name)+'</strong><span>'+esc(stages[j.status])+'</span><b>'+esc(j.progress)+'%</b></div>'+
+        '<progress max="100" value="'+esc(j.progress)+'" aria-label="'+esc(j.name)+' 试验进度"></progress>'+
+        '<div class="job-detail"><span>'+esc(j.message)+'</span><small>'+esc(desc.join(' · '))+'</small></div>'+
+        '<div class="row">'+actions+(['queued','running'].includes(j.status)?button('cancel','取消任务'):button('delete','删除记录'))+'</div></div>';
+    }).join('') || '<p class="hint">暂无试验记录。选择模型和正脸视频，生成第一条口型预览。</p>';
+    if(last!==html){$('lab-list').innerHTML=html;last=html}
+  }
+  async function refresh(force=false) {
+    if(!authed || page!=='sec-avatar' || $('lab-panel').hidden || (!force && !live()))return;
+    if(reading){again ||= force;return}
+    reading=true;
+    const current=generation;
+    try {
+      const data=await api('/v1/avatars/trial');
+      if(current!==generation||!authed)return;
+      jobs=data.jobs;models=data.models;
+      if(!busy && $('lab-state').dataset.offline){note('');delete $('lab-state').dataset.offline}
+      draw();
+    } catch(e){
+      $('lab-state').dataset.offline='1';note('暂时无法刷新记录 · '+e.message,true);
+    } finally {
+      reading=false;
+      if(again){again=false;refresh(true)}
+    }
+  }
+  async function action(e) {
+    const button=e.target.closest('button[data-op]');
+    if(!button)return;
+    const id=button.closest('[data-job]').dataset.job;
+    const j=jobs.find(t=>t.id===id),op=button.dataset.op;
+    if(!j)return;
+    if(op==='play'){
+      closeVideo();playing=id;
+      const url='/v1/avatars/trial/'+id+'.mp4';
+      $('lab-video').muted=true;
+      $('lab-video').src=url;
+      $('lab-download').href=url;
+      $('lab-download').download=j.name+'-'+titles[j.model]+'.mp4';
+      $('lab-now').textContent=j.name+' · '+titles[j.model];
+      $('lab-view').hidden=false;
+      draw();
+      $('lab-view').scrollIntoView({block:'center'});
+      return;
+    }
+    if(op==='reuse') {
+      document.querySelector('[name="lab-kind"][value="'+j.model+'"]').checked=true;
+      controls();$('lab-base').value=j.base||id;$('lab-drive').value='';controls();
+      $('lab-form').scrollIntoView({block:'center'});$('lab-drive').focus();
+      return;
+    }
+    if(!confirm(op==='cancel'?'确定中止本次试验？':'删除这条记录及其本机素材、预览和训练结果？已选的直播形象不受影响。'))return;
+    if(playing===id)closeVideo();
+    try{
+      await api('/v1/avatars/trial/actions',{id,action:op,confirmed:true});
+      note('');await refresh(true);
+    }catch(e){note(e.message,true)}
+  }
+  function submit(e){
+    e.preventDefault();
+    if(busy||live()||!authed)return;
+    const base=$('lab-base').value,source=$('lab-source').files[0],drive=$('lab-drive').files[0];
+    if(!base&&!source)return note('请先选择正脸视频。',true);
+    if(base&&!drive)return note('请先选择新的试音文件。',true);
+    if((drive?.size||0)>32*1024*1024)return note('试音文件请控制在 32 MB 内。',true);
+    if((base?0:source.size)+(drive?.size||0)>=500*1024*1024)return note('文件合计请控制在 500 MB 以内。',true);
+    if(latest?.playout && !latest.playout.paused && (latest.playout.loop || latest.playout.current) &&
+        !confirm('正在排播，试验会占用显卡，可能造成直播卡顿。继续试验吗？'))return;
+    const fd=new FormData();
+    fd.append('model',model());fd.append('base',base);fd.append('name',base?'':$('lab-name').value.trim());
+    fd.append('epochs',$('lab-epochs').value);
+    if(!base)fd.append('source',source);
+    if(drive)fd.append('drive',drive);
+    const xhr=pending=new XMLHttpRequest();
+    busy=true;controls();note('准备上传…');
+    xhr.open('POST','/v1/avatars/trial');xhr.responseType='json';xhr.timeout=300000;
+    xhr.upload.onprogress=e=>{if(e.lengthComputable&&e.total)note('本机上传 '+Math.floor(100*e.loaded/e.total)+'%')};
+    xhr.onloadend=()=>{
+      if(pending!==xhr)return;
+      pending=null;busy=false;
+      if(xhr.status===401){showLogin('请重新登录');return}
+      if(xhr.status===202&&xhr.response?.id)note('任务已提交，进度见下方。');
+      else note(xhr.response?.error||'未确认任务，请检查试验记录。',true);
+      controls();refresh(true);
+    };
+    xhr.send(fd);
+  }
+  function reset(){
+    generation++;
+    closeVideo();
+    const xhr=pending;pending=null;xhr?.abort();jobs=[];models={};last='';busy=false;
+    $('lab-list').replaceChildren();$('lab-form').reset();controls();note('');
+  }
+  function mount(){
+    $('lab-open').onclick=()=>{
+      const p=$('lab-panel');p.hidden=!p.hidden;
+      $('lab-open').textContent=p.hidden?'试用三种模型':'收起试验';
+      $('lab-open').setAttribute('aria-expanded',String(!p.hidden));
+      if(p.hidden)closeVideo();else {controls();refresh(true)}
+    };
+    $('lab-options').onchange=()=>{controls();note('')};
+    $('lab-base').onchange=controls;
+    $('lab-close').onclick=closeVideo;
+    $('lab-refresh').onclick=()=>refresh(true);
+    $('lab-list').onclick=action;
+    $('lab-form').onsubmit=submit;
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)$('lab-video').pause();else refresh(true)});
+  }
+  return {refresh,mount,reset,closeVideo};
 })();

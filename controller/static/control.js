@@ -157,6 +157,7 @@ function navigate() {
   const links = [...document.querySelectorAll('nav a')];
   const link = links.find(a => a.hash === target) || links[0];
   page = link.hash.slice(1);
+  if (page!=='sec-avatar') TrialPanel.closeVideo();
   clearFieldIssue();
   if(correction && page!==(correction.kind==='script'?'sec-studio':'sec-catalog')){
     correction=null;jumpToScript='';

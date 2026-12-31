@@ -24,6 +24,7 @@ from pathlib import Path
 
 from . import avatars, collector, danmaku, dashboard, edge_tts, interaction, live_http, llm, realtime, script_import, store, tts, reply_rules
 from .engine import Engine, EngineError
+from . import avatar_lab
 from .qa import analyze
 from . import links, model_settings, scenery, shop_bridge, showcase
 
@@ -424,6 +425,43 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _trial_video(self, ident):
+        try:
+            movie=avatar_lab.preview(ident)
+            size=movie.stat().st_size
+        except (ValueError,OSError):
+            return self._send(404, {"error":"未找到试验视频"})
+        start,end=0,size-1
+        requested=self.headers.get("Range")
+        if requested:
+            match=re.fullmatch(r"bytes=(\d{1,16})-(\d{0,16})",requested)
+            if not match:
+                return self._send(416, {"error":"无效的播放范围"})
+            start=int(match[1])
+            end=min(end, int(match[2] or end))
+            if start>end:
+                return self._send(416, {"error":"播放范围超出视频"})
+        with movie.open("rb") as f:
+            self.send_response(206 if requested else 200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Cache-Control","private, no-store")
+            self.send_header("Accept-Ranges","bytes")
+            if requested:
+                self.send_header("Content-Range",f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length",str(end-start+1))
+            self.end_headers()
+            f.seek(start)
+            remaining=end-start+1
+            try:
+                while remaining>0:
+                    block=f.read(min(remaining,262144))
+                    if not block:
+                        break
+                    self.wfile.write(block)
+                    remaining-=len(block)
+            except (ConnectionError,TimeoutError):
+                pass
+
     def _page(self, name):
         text = (STATIC / name).read_text(encoding="utf-8")
         self._send(200, text, "text/html; charset=utf-8")
@@ -497,6 +535,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "not found"})
             ctype = {"css": "text/css", "js": "application/javascript"}.get(f.suffix.lstrip("."), "application/octet-stream")
             return self._file(f, ctype + "; charset=utf-8")
+        trial=re.fullmatch(r"/v1/avatars/trial/([0-9a-f]{32})\.mp4",path)
+        if trial:
+            if not self._operator_ok():
+                return self._send(401, {"error":"请先登录"})
+            return self._trial_video(trial[1])
         if path == "/v1/avatars/thumb":
             if not self._operator_ok():
                 return self._send(401, {"error": "未登录或操作口令错误"})
@@ -546,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
                 SESSIONS.pop(sid, None)
             return self._send(200, {"ok": True},
                               cookie="ctl_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
-        if path == "/v1/avatars/generate":
+        if path in ("/v1/avatars/generate","/v1/avatars/trial"):
             if not self._operator_ok():
                 return self._send(401, {"error": "未登录或操作口令错误"})
             length = int(self.headers.get("Content-Length") or 0)
@@ -555,10 +598,14 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(length)
             ctype = self.headers.get("Content-Type", "")
             try:
+                if path.endswith("/trial"):
+                    return self._send(202,avatar_lab.submit(avatar_lab.parts(raw,ctype)))
                 code, obj = _avatar_generate(raw, ctype)
                 return self._send(code, obj)
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
+            except OSError:
+                return self._send(500, {"error":"保存失败，请检查磁盘空间和目录权限。"})
         m = re.match(r"^/v1/catalog/switches/([0-9a-f-]{36})/(confirmations|fail|reconcile)$", path)
         try:
             payload = self._body()
@@ -1603,6 +1650,7 @@ def _engine_restart(_payload=None):
 
 
 ROUTES_GET = {
+    "/v1/avatars/trial": lambda: (200, avatar_lab.history()),
     "/health": _health, "/v1/state": _state, "/v1/dashboard": _dashboard, "/v1/catalog": _catalog,
     "/v1/card-capabilities": _caps, "/v1/stage": _stage,
     "/v1/audit": _audit, "/v1/utterances": _utts, "/v1/host-profiles": _profiles,
@@ -1613,6 +1661,7 @@ ROUTES_GET = {
     "/v1/models/tts": lambda: (200, _public_config()["tts"]),
 }
 ROUTES_POST = {
+    "/v1/avatars/trial/actions": avatar_lab.change,
     "/v1/catalog/facts": _set_fact, "/v1/qa/preview": _preview, "/v1/qa/trial": _trial,
     "/v1/events/comments": _comments, "/v1/danmaku": _danmaku_action,
     "/v1/qa/rules": reply_rules.manage, "/v1/interaction": _interaction_save, "/v1/showcase": _shop_post,

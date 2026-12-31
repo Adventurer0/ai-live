@@ -117,7 +117,7 @@ def generation_limits(engine_base):
             and (runtime / "_internal/avatars/wav2lip").is_dir()
             and not (runtime / "_internal/avatars/musetalk").exists()
             and not any((runtime / "models").glob("*musetalk*"))):
-        return {"musetalk": "本机引擎只配置了 Wav2Lip。使用 MuseTalk 需要配套的推理引擎、依赖和权重。"}
+        return {"musetalk": "本机直播引擎使用 Wav2Lip。试用 MuseTalk 1.5 请点上方「试用三种模型」，不会改变直播人物。"}
     return {}
 
 
