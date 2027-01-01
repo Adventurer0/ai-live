@@ -1,5 +1,7 @@
 """复制最小控制器到临时目录，用假引擎和合成 WAV 运行回归，不读取部署数据库。"""
 import argparse
+from datetime import datetime, timedelta, timezone
+import json
 from contextlib import closing
 import os
 from pathlib import Path
@@ -25,6 +27,16 @@ def run(node):
             for file in (ROOT / sub).glob(pattern):
                 if file.is_file():
                     shutil.copy2(file, root / sub / file.name)
+        # 只更新临时目录里的测试样本。排播截止时间按真实时钟计算，固定日期会让新年后全部回答过期。
+        seed = root / "state" / "catalog.json"
+        catalog = json.loads(seed.read_text(encoding="utf-8"))
+        demos = {p["sku"] for p in catalog["products"] if p["status"] == "test"}
+        horizon = (datetime.now(timezone.utc).date() + timedelta(days=30)).isoformat()
+        for fact in catalog["facts"]:
+            if (fact["sku"] in demos and fact.get("source_id", "").startswith("S-TEST-")
+                    and fact.get("valid_to") == "2026-12-31"):
+                fact["valid_to"] = max(fact["valid_to"], horizon)
+        seed.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
         shutil.copy2(ROOT / "tests" / "measure_break_in.py", root / "tests" / "measure_break_in.py")
         tools = root / "tools"
         tools.mkdir()

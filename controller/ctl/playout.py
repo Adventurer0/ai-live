@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import store, tts, edge_tts, realtime
+from . import douyin, store, tts, edge_tts, realtime
 from .engine import EngineError
 
 LEASE_MAX_AGE = 45  # 舞台超过该秒数没有心跳，视为页面失联
@@ -579,6 +579,8 @@ class Playout:
                 and (card.get("confirmation_kind") != "assistant" or self.shop_ready and self.shop_ready(card)))
 
     def gate(self, utt):
+        if not douyin.eligible(utt.get("evidence")):
+            return False, "source_changed"
         st = self._sync()
         if utt.get("room_id") and utt["room_id"] != self.room_id:
             return False, "room_mismatch"

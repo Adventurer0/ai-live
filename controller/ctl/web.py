@@ -26,7 +26,7 @@ from . import avatars, collector, danmaku, dashboard, edge_tts, interaction, liv
 from .engine import Engine, EngineError
 from . import avatar_lab
 from .qa import analyze
-from . import links, model_settings, scenery, shop_bridge, showcase
+from . import douyin, links, model_settings, scenery, shop_bridge, showcase
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "static"
@@ -124,7 +124,7 @@ def _enqueue(kind, text, payload, priority, base):
 def _build_reply(text, ctx, cfg, result, source, *, rid=None, session=None, canceled=None):
     """真实回答和无声试答使用同一模型、超时与校验流程。试答不写入收件箱或回答缓存。"""
     lcfg = cfg.get("llm") or {}
-    if source == "wxlive":
+    if source in ("wxlive", "douyin"):
         lcfg = {**lcfg, "_live": True}
     provider = result["reason"] if result.get("reason") in ("preset", "simple") else "rules"
     model_ms = None
@@ -145,9 +145,9 @@ def _build_reply(text, ctx, cfg, result, source, *, rid=None, session=None, canc
             else:
                 model_ctx = llm.question_context(text, ctx, result)
                 generate, args = llm.answer, (text, model_ctx, lcfg)
-            spoken = cached or (realtime.MODEL.call(generate, *args) if source == "wxlive"
+            spoken = cached or (realtime.MODEL.call(generate, *args) if source in ("wxlive", "douyin")
                                 else generate(*args))
-            if (interaction.private(spoken) or (MODE == "live" and not llm.live_answer_supported(spoken, ctx, result))):
+            if (interaction.private(spoken) or ((MODE == "live" or source == "douyin") and not llm.live_answer_supported(spoken, ctx, result))):
                 provider = "llm_blocked"
                 if rid is not None:
                     store.audit("llm.unverified", "system", str(rid))
@@ -245,12 +245,85 @@ def _shop_post(payload):
         return _reject(str(exc), 409)
 
 
-def answer_comment(payload, *, current=None):
+def _douyin_get():
+    with store.read_snapshot():
+        return 200, {"settings": douyin.read(), "products": douyin.products(),
+                     "catalog_version": store.catalog_version(), "receiver": collector.DOUYIN.status(),
+                     "desktop": callable(getattr(STATE, "notify_douyin", None))}
+
+
+def _douyin_comment(room, text, nickname, event_id, occurred_at="", *, current=None):
+    text = interaction.without_nickname(text, nickname)
+    if not text or interaction.private(text) or "@" in text or "＠" in text:
+        return {"state": "silent", "reason": "private"}
+    return answer_comment(dict(source="douyin", room_id=room, text=text, event_id=event_id,
+                               occurred_at=occurred_at), current=current, internal_douyin=True)
+
+
+def _douyin_lane(text):
+    with store.read_snapshot():
+        _, cfg, result = douyin.resolve(text, store.config())
+        if interaction.use_model(result, cfg.get("llm") or {}):
+            return "general" if result.get("reason") == "general" else False
+        return True
+
+
+def _douyin_post(payload):
+    feed = collector.DOUYIN
+    action = payload.get("action")
+    notify = getattr(STATE, "notify_douyin", None)
+    with douyin.LOCK:
+        if action == "stop":
+            feed.stop()
+            if callable(notify):
+                notify(None, None)
+        elif action == "save":
+            if feed.active:
+                return _reject("请先停止抖音接收，再修改房间或商品绑定", 409)
+            douyin.save(payload)
+        elif action == "test":
+            question = str(payload.get("question") or "").strip()
+            if not 1 <= len(question) <= 300:
+                raise ValueError("请输入 1 至 300 字的模拟问题")
+            with store.read_snapshot():
+                _, cfg, result = douyin.resolve(question, store.config())
+                return 200, {"result": result, "model": interaction.use_model(result, cfg.get("llm") or {})}
+        elif action in ("start", "show"):
+            if not callable(notify):
+                return _reject("请在新版桌面工作台内开启抖音接收", 409)
+            state = douyin.read()
+            if action == "show":
+                if not feed.active:
+                    return _reject("请先开启抖音接收", 409)
+                notify(feed.active, state["room"])
+            else:
+                if feed.active:
+                    return _reject("抖音已开启，如要换房请先停止接收", 409)
+                douyin.validate(state)
+                if payload.get("revision") != state["revision"] or (
+                        state["links"] and state.get("catalog_version") != store.catalog_version()):
+                    return _reject("配置或商品资料已变化，请重新读取并核对后保存", 409)
+                if payload.get("reviewed") is not True:
+                    return _reject("请核对本场抖音房间、商品和报价，确认后再开启")
+                token = feed.start(ROOM, _douyin_comment, _douyin_lane, _reply_context, expected_live=state["room"])
+                try:
+                    notify(token, state["room"])
+                except Exception:
+                    feed.stop()
+                    raise
+        else:
+            raise ValueError("未知抖音接收操作")
+        return _douyin_get()
+
+
+def answer_comment(payload, *, current=None, internal_douyin=False):
     source = str(payload.get("source") or "manual")
-    if source not in ("official", "oba", "manual", "wxlive"):
+    dy = source == "douyin" and internal_douyin and current is not None
+    dy_stamp = douyin.stamp() if dy else None
+    if not dy and source not in ("official", "oba", "manual", "wxlive"):
         raise ValueError("source 只能是 official/oba/manual/wxlive")
     # wxlive 只处理来自宿主管道或已开启的结构化转发。
-    if MODE == "rehearsal" and source not in ("manual", "wxlive"):
+    if not dy and MODE == "rehearsal" and source not in ("manual", "wxlive"):
         raise PermissionError("演练模式只接受 manual 和 wxlive 来源，官方或 OBA 接入需切换模式")
     room = str(payload.get("room_id") or "").strip()
     text = str(payload.get("text") or "").strip()
@@ -281,7 +354,7 @@ def answer_comment(payload, *, current=None):
         store.inbox_mark(rid, "silent", "safe_hold")
         return {"state": "silent", "reason": "safe_hold", "event_id": event_id}
     def canceled():
-        return current is not None and not current()
+        return (current is not None and not current()) or (dy and (not dy_stamp or douyin.stamp() != dy_stamp))
 
     def discard(reason):
         if reason == "source_changed" and getattr(current, "expired", lambda: False)():
@@ -291,7 +364,7 @@ def answer_comment(payload, *, current=None):
 
     if canceled():
         return discard("source_changed")
-    if source == "wxlive" and STATE.playout.paused:
+    if source in ("wxlive", "douyin") and STATE.playout.paused:
         return discard("operator_paused")
     # 固定提问时的商品、资料和舞台版本，延迟返回的模型答案仍须通过原版本门禁。
     card = store.room_card(room)
@@ -300,9 +373,13 @@ def answer_comment(payload, *, current=None):
         return {"state": "silent", "reason": "card_not_confirmed", "event_id": event_id}
     catalog_version = store.catalog_version()
     session_epoch = store.stage_get().get("session_epoch")
-    ctx = ctx_for(room)
     cfg = store.config()
-    result = _resolve(text, ctx, cfg)
+    if dy:
+        with store.read_snapshot():
+            ctx, cfg, result = douyin.resolve(text, cfg)
+    else:
+        ctx = ctx_for(room)
+        result = _resolve(text, ctx, cfg)
     action = result.get("action")
     if action == "silent":
         store.inbox_mark(rid, "silent", result.get("reason", ""), sku=result.get("rule_sku"),
@@ -312,7 +389,7 @@ def answer_comment(payload, *, current=None):
     # 在请求模型前预留插播位置。慢请求、队列满、异常退出都要释放。
     slot = nullcontext("")
     ready = False
-    if source in ("wxlive", "official", "oba") and bcfg.get("enabled") and STATE is not None:
+    if source in ("wxlive", "douyin", "official", "oba") and bcfg.get("enabled") and STATE is not None:
         soft = bool(bcfg.get("soft", True))
         ready = not soft and bool(bcfg.get("wait_ready", False))
         slot = nullcontext("ready") if ready else STATE.playout.preparing_answer(soft=soft)
@@ -330,6 +407,11 @@ def answer_comment(payload, *, current=None):
                              result.get("rule_sku") or result.get("subject_sku") or card["sku"])
         if canceled():
             return discard("source_changed")
+        if dy and result.get("reason") != "link_quote":
+            if douyin.unsafe_offer(result.get("spoken", "")):
+                return discard("dy_price")
+            if (link := links.parse(text)) and result.get("spoken"):
+                result["spoken"] = f"抖音{link['numbers'][0]}号链接，" + result["spoken"]
         # 规则只受引用事实的日期限制。模型看过整份上下文，不能在其任何依据过期后播出。
         evidence = result.get("evidence") or []
         deadlines = [f["valid_to"] for facts in (model_ctx.get("facts") or {}).values() for f in facts.values()
@@ -340,6 +422,9 @@ def answer_comment(payload, *, current=None):
                     catalog_version=catalog_version, session_epoch=session_epoch, run_epoch=rs["run_epoch"],
                     expires_seconds=ANSWER_TTL_SOFT if break_mode == "soft" else 30,
                     evidence=result.get("evidence"), valid_until=min(deadlines, default=""))
+        if dy:
+            base["evidence"] = {"douyin_session": dy_stamp, "facts": evidence}
+
         def enqueue():
             if canceled():
                 return None
@@ -794,6 +879,8 @@ def _dashboard():
     data = dashboard.snapshot(STATE, ROOM, MODE, CARD_MODE)
     if _director():
         data["shop"] = _director().status()
+    if collector.DOUYIN.active:
+        data["douyin"] = {k: v for k, v in collector.DOUYIN.status().items() if k != "recent"}
     data["draft_scope"] = uuid.uuid5(uuid.NAMESPACE_URL, str(store.DB_PATH.resolve())).hex
     host = getattr(STATE, "desktop", None)
     if host is not None:
@@ -1655,6 +1742,7 @@ ROUTES_GET = {
     "/v1/card-capabilities": _caps, "/v1/stage": _stage,
     "/v1/audit": _audit, "/v1/utterances": _utts, "/v1/host-profiles": _profiles,
     "/v1/inbox": _inbox, "/v1/config": _config_get, "/v1/avatars": _avatars_get,
+    "/v1/douyin": _douyin_get,
     "/v1/danmaku": _danmaku_get, "/v1/showcase": _shop_get,
     "/v1/avatars/tasks": _avatar_tasks, "/v1/voices": _profiles,
     "/v1/models/llm": lambda: (200, _public_config()["llm"]),
@@ -1664,6 +1752,7 @@ ROUTES_POST = {
     "/v1/avatars/trial/actions": avatar_lab.change,
     "/v1/catalog/facts": _set_fact, "/v1/qa/preview": _preview, "/v1/qa/trial": _trial,
     "/v1/events/comments": _comments, "/v1/danmaku": _danmaku_action,
+    "/v1/douyin": _douyin_post,
     "/v1/qa/rules": reply_rules.manage, "/v1/interaction": _interaction_save, "/v1/showcase": _shop_post,
     "/v1/catalog/rooms/set-card": _set_card,
     "/v1/stage/ticket": _stage_ticket, "/v1/stage/offer": _stage_offer,
@@ -1699,6 +1788,7 @@ def _run_controller(httpd):
     from .playout import Playout
     STATE = type("S", (), {})()
     STATE.desktop = getattr(httpd, "desktop", None)
+    STATE.notify_douyin = getattr(httpd, "notify_douyin", None)
     STATE.notify_feed = getattr(httpd, "notify_feed", None)
     STATE.warm_replies = _warm_replies
     if getattr(STATE.desktop, "mode", None) == "audio":
@@ -1750,6 +1840,7 @@ def _run_controller(httpd):
     try:
         httpd.serve_forever()
     finally:
+        collector.DOUYIN.stop()
         STATE.shop.close()
         collector.FEED.stop()
         live_http.CHAT.close()

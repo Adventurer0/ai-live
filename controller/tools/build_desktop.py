@@ -42,11 +42,14 @@ def build(local=None):
     src = BASE / "desktop" / "Studio.cs"
     channels = src.with_name("Channels.cs")
     background = src.with_name("Background.cs")
+    cast = src.with_name("DualCast.cs")
+    douyin = src.with_name("Douyin.cs")
+    comments = src.with_name("Douyin.js")
     shop = src.with_name("Shop.js")
     manifest = src.with_suffix(".manifest")
     icon = src.with_name("DigiLive.ico")
-    digest = hashlib.sha256(src.read_bytes() + channels.read_bytes() + background.read_bytes() + shop.read_bytes()
-                            + manifest.read_bytes() + icon.read_bytes() + DIGEST.encode()).hexdigest()[:14]
+    digest = hashlib.sha256(src.read_bytes() + channels.read_bytes() + background.read_bytes() + cast.read_bytes() + shop.read_bytes()
+                            + douyin.read_bytes() + comments.read_bytes() + manifest.read_bytes() + icon.read_bytes() + DIGEST.encode()).hexdigest()[:14]
     dest = BASE.parent / "build" / ("studio-" + digest)
     exe = dest / "DigiLive.exe"
     if all((dest / Path(f).name).is_file() for f in FILES) and exe.is_file():
@@ -64,7 +67,8 @@ def build(local=None):
                 "/win32icon:" + str(icon),
                 "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", "/r:System.dll", "/r:System.Web.Extensions.dll",
                 "/r:" + Path(FILES[0]).name, "/r:" + Path(FILES[1]).name, "/resource:" + str(shop) + ",DigiLive.Shop.js",
-                str(src), str(channels), str(background)]
+                "/resource:" + str(comments) + ",DigiLive.Douyin.js",
+                str(src), str(channels), str(background), str(cast), str(douyin)]
         result = subprocess.run(args, cwd=tmp, capture_output=True)
         if result.returncode:
             raise RuntimeError(result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace"))

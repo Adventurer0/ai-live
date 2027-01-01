@@ -63,6 +63,30 @@ namespace DigiLive {
         ChannelAssistant channels;
         ProductBackground background;
         CameraPreview preview;
+        bool castBusy;
+        async void CastCommand(string action) {
+            if(castBusy || closing) return;
+            castBusy=true;
+            string answer;
+            try {
+                if(action=="cast-screen") {
+                    ShowCamera();
+                    answer="在抖音添加「窗口捕获」，选择 DigiLive 数字人画面。声音仍需单独选择。";
+                } else if(action=="cast-open") {
+                    answer=await Task.Run(()=>DualCast.Open());
+                } else {
+                    var result=await Task.Run(()=>DualCast.Check(root,action=="cast-test",Standard && !useExternal ? server.Id : 0));
+                    answer=new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(result);
+                }
+            } catch(Exception) { answer="无法完成操作。请检查本机客户端或手动打开直播伴侣。"; }
+            finally { castBusy=false; }
+            if(closing || view.IsDisposed) return;
+            try {
+                if(IsConsole(view.CoreWebView2.Source))
+                    view.CoreWebView2.PostWebMessageAsString("cast "+answer);
+            } catch(InvalidOperationException) {}
+        }
+
         void ShowCamera() {
             if(closing) return;
             if(!File.Exists(Path.Combine(root,"controller","tools","ffmpeg.exe"))) {
@@ -236,13 +260,32 @@ namespace DigiLive {
                 tray.ShowBalloonTip(2200,"DigiLive 正在后台运行","讲解和回答继续。双击图标恢复，右键可全部退出。",ToolTipIcon.Info);
             }
         }
+        DouyinAssistant douyin;
+        string douyinToken;
+        void EndDouyin() {
+            douyinToken=null;
+            if(douyin!=null) {douyin.End();douyin=null;}
+        }
+        void OpenDouyin(string line) {
+            if(line=="DOUYIN STOP"){EndDouyin();return;}
+            string[] parts=line.Split(' ');
+            Guid guid;
+            if(parts.Length!=3 || !Guid.TryParseExact(parts[1],"N",out guid) ||
+               !System.Text.RegularExpressions.Regex.IsMatch(parts[2],"^[1-9][0-9]{0,19}$")) return;
+            string id=parts[1];
+            if(douyin==null || id!=douyinToken) {
+                EndDouyin();douyinToken=id;
+                douyin=new DouyinAssistant(profile,Icon,parts[2],json=>SendFeed(id,json));
+            }
+            douyin.RestoreWindow();
+        }
         void EndChannels() {
             assistantItem.Enabled=false;
             channelsToken=null;
             if(channels!=null){ channels.End();channels=null; }
         }
         void SendFeed(string token,string message) {
-            if(closing || token!=channelsToken) return;
+            if(closing || (token!=channelsToken && token!=douyinToken)) return;
             var line="FEED "+token+" "+Convert.ToBase64String(Encoding.UTF8.GetBytes(message));
             if(line.Length>1024*1024 || !outgoing.TryAdd(line))
                 throw new InvalidOperationException("评论队列已满");
@@ -260,6 +303,7 @@ namespace DigiLive {
                 while(!closing) {
                     var line=await server.StandardOutput.ReadLineAsync();
                     if(line==null || closing) return;
+                    if(line.StartsWith("DOUYIN ",StringComparison.Ordinal)) {OpenDouyin(line);continue;}
                     if(line=="CHANNELS STOP"){ EndChannels(); continue; }
                     if(line.StartsWith("VIDEO ",StringComparison.Ordinal)){ SetBackground(line.Substring(6)); continue; }
                     if(line.StartsWith("SHOP ",StringComparison.Ordinal)){
@@ -281,7 +325,7 @@ namespace DigiLive {
                         channels.Show();channels.Hide();
                     } else channels.RestoreWindow();
                 }
-            } catch(Exception) { if(!closing) EndChannels(); }
+            } catch(Exception) { if(!closing) {EndChannels();EndDouyin();} }
         }
         async Task StartStudio() {
             try {
@@ -334,10 +378,13 @@ namespace DigiLive {
                     try { action=e.TryGetWebMessageAsString(); } catch(ArgumentException) { return; }
                     if(action=="hide") HideWindow();
                     else if(action=="choose-clips") ChooseClips();
+                    else if(action=="cast-test" || action=="cast-audio" || action=="cast-open" || action=="cast-screen")
+                        CastCommand(action);
                     else if(action=="exit" || action=="confirmed") ExitAll();
                     else if(action=="mode0" || action=="mode1" || action=="mode2") Mode(action[4]-'0',true);
                     else if(action=="ready"){
                         status.Visible=false; view.Visible=true; view.BringToFront(); SyncMode();
+                        view.CoreWebView2.PostWebMessageAsString("cast-enabled");
                     }
                 };
                 core.NavigationCompleted+=(o,e)=>{
@@ -358,7 +405,7 @@ namespace DigiLive {
         }
         void Failure(string message) {
             if(failed || closing) return;
-            failed=true; SetBackground(""); EndChannels();Restore(); view.Visible=false;
+            failed=true; SetBackground(""); EndChannels();EndDouyin();Restore(); view.Visible=false;
             status.Visible=true; status.BringToFront();
             status.Text="DigiLive  ·  启动或运行异常\r\n\r\n"+message+"\r\n\r\n请关闭本窗口后重试。";
             status.ForeColor=Color.FromArgb(250,187,139);
@@ -394,7 +441,7 @@ namespace DigiLive {
         }
         async void ExitAll() {
             if(closing || finished) return;
-            closing=true; SetBackground(""); EndChannels();
+            closing=true; SetBackground(""); EndChannels();EndDouyin();
             view.Visible=false;status.Visible=true;status.BringToFront();
             status.Text="正在结束排播并关闭工作台…"; tray.Text="DigiLive · 正在退出";
             await Task.Run((Action)StopChild);
@@ -416,7 +463,7 @@ namespace DigiLive {
         }
         void Release() {
             if(preview!=null && !preview.IsDisposed) preview.Dispose();
-            closing=true; SetBackground(""); EndChannels();tray.Visible=false; tray.Dispose();
+            closing=true; SetBackground(""); EndChannels();EndDouyin();tray.Visible=false; tray.Dispose();
             StopChild();
             if(server!=null)server.Dispose();
             job.Dispose();

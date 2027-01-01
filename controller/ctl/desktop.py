@@ -87,6 +87,8 @@ class ManagedEngine:
             danmaku.RECEIVER.stop()
             if collector.FEED.active:
                 collector.FEED.receive(collector.FEED.active, {"state": "loading"})
+            if collector.DOUYIN.active:
+                web._douyin_post({"action": "stop"})
             state.playout.finish_session()
             state.headless.release_own()
             self.stop()
@@ -127,6 +129,13 @@ class DesktopServer(ThreadingHTTPServer):
                 self.channel.write("VIDEO " + (tag or "OFF") + "\n")
                 self.channel.flush()
 
+    def notify_douyin(self, token, room):
+        with self._write:
+            if not self._ready:
+                raise ValueError("桌面助手尚未就绪")
+            self.channel.write((f"DOUYIN {token} {room}" if token else "DOUYIN STOP") + "\n")
+            self.channel.flush()
+
     def notify_feed(self, token):
         # 只向创建此进程的同一桌面窗口发送开关命令。
         with self._write:
@@ -157,12 +166,15 @@ class DesktopServer(ThreadingHTTPServer):
                     if not message or message.strip() == "EXIT":
                         break
                     if message.startswith("FEED "):
-                        collector.FEED.read_line(message)
+                        token = message.split(" ", 2)[1]
+                        feed = collector.DOUYIN if token == collector.DOUYIN.active else collector.FEED
+                        feed.read_line(message)
             except (OSError, ValueError):
                 pass
             finally:
                 self._ready = False
                 collector.FEED.stop()
+                collector.DOUYIN.stop()
                 self.desktop.closing.set()
                 self.shutdown()
 

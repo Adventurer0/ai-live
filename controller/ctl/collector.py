@@ -35,7 +35,8 @@ def _id(value):
 
 class LiveFeed:
     """不启动额外 HTTP 端口。快答、模型分队处理，迟到的回答不能跨场次播出。"""
-    def __init__(self):
+    def __init__(self, source="channels"):
+        self.source = source
         self.lock = threading.RLock()
         self.active = None
         self.epoch = 0
@@ -55,12 +56,13 @@ class LiveFeed:
         self.notices = self.model_answers = self.model_timeouts = 0
         self.last_error = ""
 
-    def start(self, room, on_comment, classify, context, warm=None):
+    def start(self, room, on_comment, classify, context, warm=None, *, expected_live=None):
         with self.lock:
             if self.active:
                 return self.active
             self._reset()
             self.room = room
+            self.expected_live = expected_live
             self.since = time.time()
             self.active = token = uuid.uuid4().hex
             self.context = context
@@ -68,7 +70,7 @@ class LiveFeed:
             self.jobs = tuple(queue.Queue(limit) for limit in (80, 20, 6, 24, 4))
             for i, name in enumerate(("dispatch", "local", "model", "cached", "general")):
                 threading.Thread(target=self._worker, args=(token, i, self.jobs, classify, on_comment),
-                                 daemon=True, name="channels-" + name).start()
+                                 daemon=True, name=self.source + "-" + name).start()
             if warm is not None:
                 threading.Thread(target=warm, args=(token,), daemon=True, name="channels-voice-cache").start()
             return token
@@ -88,7 +90,7 @@ class LiveFeed:
             age = round(now - self.packet, 1) if self.packet else None
             if phase == "online" and age is not None and age > FRESH:
                 phase = "stale"
-            return dict(running=bool(self.active), source="channels", phase=phase,
+            return dict(running=bool(self.active), source=self.source, phase=phase,
                         room=self.room, host="", port=0, url="", forward_url="",
                         uptime=int(now - self.since) if self.active else 0, started_at=self.since,
                         last_packet=_time_text(self.packet), age=age, last_comment=_time_text(self.last_comment),
@@ -128,12 +130,16 @@ class LiveFeed:
                 return False
             state = obj.get("state")
             if isinstance(state, str) and state in STATES:
-                if state in ("login", "offline", "loading"):
+                if state in ("login", "offline", "loading") or (self.source == "douyin" and self.live):
                     self._invalidate()
                 self.phase = state
                 return True
             events = obj.get("comments")
             live = _id(obj.get("live"))
+            if self.expected_live and live != self.expected_live:
+                self._invalidate()
+                self.phase = "offline"
+                return False
             if state != "feed" or not live or not isinstance(events, list) or len(events) > 256:
                 self.phase = "format"
                 return False
@@ -159,7 +165,7 @@ class LiveFeed:
                 if not mid and not at:
                     # 无编号的消息按短时间窗口去重，重复回包不会重复朗读。
                     mid = "text:" + _digest(text)
-                eid = "channels:" + _digest(live, mid or (text, when))
+                eid = self.source + ":" + _digest(live, mid or (text, when))
                 if any(key == eid and (not mid.startswith("text:") or now - t < FRESH) for key, t in self.seen):
                     self.duplicates += 1
                     continue
@@ -270,3 +276,4 @@ class LiveFeed:
 
 
 FEED = LiveFeed()
+DOUYIN = LiveFeed("douyin")

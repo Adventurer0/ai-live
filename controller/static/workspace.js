@@ -250,6 +250,209 @@ const DigiDrafts = (() => {
   return {mount,open,get,update,restore,rememberSelection,writeScript,scriptNote,saved,snapshot,rebase,flush,applied,hasPendingSettings};
 })();
 
+// 双播复用本机输出，客户端进程、画面可读和平台已开播分开表述。
+window.DigiDouyin = (() => {
+  const el = id => document.getElementById('dy-'+id);
+  const phases = {opening:'正在打开', loading:'正在加载', waiting:'等待识别评论', online:'已识别评论区',
+    format:'请重新定位评论', network:'页面加载失败', offline:'房间已变化', error:'助手异常', stale:'数据已中断'};
+  const reasons = {dy_unbound:'链接未绑定、商品不符或缺少默认商品', dy_price:'缺少核对价或问题超出报价范围',
+    dy_changed:'商品资料已变化，请重新核对保存', dy_multiple:'每次只问一个抖音链接', private:'包含联系方式或昵称'};
+  let saved, running=false, busy=false, dirty=false;
+  function message(text='', bad=false){
+    el('message').textContent=text;
+    el('message').hidden=!text;
+    el('message').className=bad?'dy-error':'hint';
+  }
+  function controls(){
+    el('edit').disabled=busy||running;
+    el('activate').hidden=running;
+    el('start').disabled=busy||dirty||!saved?.desktop||!el('review').checked||!saved?.settings.room;
+    el('review').disabled=busy||dirty||!saved?.desktop;
+    el('test').disabled=busy||dirty||!saved;
+    el('show').hidden=el('stop').hidden=!running;
+    for(const id of ['show','stop','open'])el(id).disabled=busy;
+  }
+  function change(){
+    dirty=true;el('review').checked=false;el('answer').textContent='';
+    message('抖音设置有修改，保存后才能试答和开启接收。');controls();
+  }
+  function draw(r){
+    if(busy)return;
+    if(r?.running){
+      const wx=document.getElementById('p-receiver');
+      if(wx && !wx.textContent.includes('抖音')){
+        wx.textContent='视频号 '+wx.textContent+' · 抖音 '+(phases[r.phase]||'等待数据');
+        if(r.phase!=='online')wx.className='';
+      }
+    }
+    if(running!==!!r?.running)el('review').checked=false;
+    running=!!r?.running;
+    el('state').textContent=running?phases[r.phase]||'等待数据':'未启动';
+    el('state').className=r?.phase==='online'?'ok-text':'';
+    el('info').textContent=running?
+      '收到 '+(r.received||0)+' · 处理中 '+(r.pending||0)+' · 已生成 '+(r.answered||0)+' · 最近评论 '+(r.last_comment||'—')+
+      (r.phase==='online'?' · 隐藏后继续接收': ' · 请在助手内检查登录或定位评论'):
+      '独立管理抖音商品。两边弹幕共用一个数字人，也会听到彼此的回答。';
+    controls();
+  }
+  function add(row={}){
+    const node=document.createElement('div');node.className='dy-item';
+    node.innerHTML='<label>链接号<input class="dy-number" inputmode="numeric" type="number" min="1" max="999"></label>'+
+      '<label>本机商品<select class="dy-sku"></select></label>'+
+      '<label>抖音价（元）<input class="dy-price" inputmode="decimal" placeholder="不报价"></label>'+
+      '<label class="dy-choice"><input type="checkbox">已核价</label>'+
+      '<label class="dy-choice"><input type="radio" name="dy-default">默认</label><button>移除</button>';
+    const select=node.querySelector('select'),check=node.querySelector('[type=checkbox]');
+    select.add(new Option(row.sku?'商品已失效，请重选':'请选择商品',''));
+    for(const p of saved.products)select.add(new Option(p.name+' · '+p.sku,p.sku));
+    if(saved.products.some(p=>p.sku===row.sku))select.value=row.sku;
+    node.querySelector('.dy-number').value=row.number??'';
+    node.querySelector('.dy-price').value=row.price||'';
+    check.checked=!!row.confirmed;
+    node.querySelector('[type=radio]').checked=!!row.number && saved.settings.current===row.number;
+    node.oninput=e=>{if(e.target.matches('select,.dy-number,.dy-price'))check.checked=false};
+    node.querySelector('button').onclick=()=>{node.remove();change()};
+    el('rows').append(node);
+  }
+  function fill(data){
+    saved=data;dirty=false;
+    el('room').value=data.settings.room;
+    el('review').checked=false;
+    el('rows').replaceChildren();data.settings.links.forEach(add);
+    el('answer').textContent='';
+    if(data.settings.links.length && data.settings.catalog_version!==data.catalog_version)
+      message('商品资料已更新，请核对每个抖音链接并重新保存。',true);
+    else if(!data.desktop)message('当前为浏览器或旧版工作台，可以编辑和试答。接收请用新版桌面工作台。');
+  }
+  function payload(){
+    let current=0;
+    const links=[...el('rows').children].map(node=>{
+      const number=Number(node.querySelector('.dy-number').value);
+      if(node.querySelector('[type=radio]').checked)current=number;
+      return {number, sku:node.querySelector('select').value, price:node.querySelector('.dy-price').value.trim(),
+        confirmed:node.querySelector('[type=checkbox]').checked};
+    });
+    return {room:el('room').value.trim(),revision:saved.settings.revision,catalog_version:saved.catalog_version,links,current};
+  }
+  async function run(action){
+    if(busy)return;
+    busy=true;controls();message();
+    let reply;
+    try{
+      const args=action==='save'?payload():action==='test'?{question:el('question').value}:
+        action==='start'?{revision:saved.settings.revision,reviewed:el('review').checked}:{};
+      reply=await api('/v1/douyin',action==='load'?undefined:{action,...args});
+      if(action==='test'){
+        const r=reply.result;
+        el('answer').textContent=reply.model?'直播时会请求模型，本次没有联网。':r.spoken||reasons[r.reason]||'此问题不会触发回答。';
+      }else{
+        if(action==='save')message('已保存抖音设置，视频号绑定保持不变。');
+        if(['load','save','start','stop'].includes(action))fill(reply);
+        if(action==='load'){el('form').hidden=false;el('open').textContent='收起设置'}
+        if(action==='stop')message('已停止抖音接收。视频号和当前播报保持不变。');
+      }
+    }catch(e){message(e.message,true)}
+    finally{busy=false;if(reply?.receiver)draw(reply.receiver);else controls()}
+  }
+  function open(){
+    if(!saved)return run('load');
+    el('form').hidden=false;el('open').textContent='收起设置';
+  }
+  function mount(){
+    el('edit').oninput=change;
+    el('open').onclick=()=>{if(el('form').hidden)return open();el('form').hidden=true;el('open').textContent=dirty?'设置抖音 · 未保存':'设置抖音与商品'};
+    el('add').onclick=()=>{add();change()};
+    el('none').onclick=()=>{el('rows').querySelectorAll('[type=radio]').forEach(r=>r.checked=false);change()};
+    el('review').onchange=controls;
+    el('reload').onclick=()=>run('load');
+    for(const action of ['save','start','show','stop','test'])el(action).onclick=()=>run(action);
+    document.getElementById('cast-bind').onclick=()=>open();
+  }
+  return {mount,draw,pending:()=>dirty||busy};
+})();
+
+window.DigiCast = (() => {
+  const el=id=>document.getElementById(id);
+  const host=window.chrome?.webview;
+  let enabled=false, busy=false, camera=false, timer, checkedAt=0, session='';
+  const ids=['cast-test','cast-open','cast-screen'];
+  function result(message,bad=false){
+    const box=el('cast-result');
+    box.textContent=message;
+    box.classList.toggle('cast-error',bad);
+  }
+  function controls(){
+    for(const id of ids)el(id).disabled=!enabled || busy || (id==='cast-screen'&&!camera);
+    el('cast-test').textContent=busy?'正在处理…':camera?'检查双路输出':'检查伴侣与声音';
+  }
+  function label(id,text,ok){
+    const node=el(id);node.textContent=text;
+    if(ok==null)delete node.dataset.ok;else node.dataset.ok=String(ok);
+  }
+  function clear(){
+    checkedAt=0;
+    label('cast-wx','未检测');label('cast-dy','未检测');
+    label('cast-camera',camera?'等待检测':'未检测到虚拟摄像头');
+    el('cast-frames').textContent=camera?'OBS Virtual Camera':'请先检查虚拟摄像头输出';
+    label('cast-sound','等待检测');el('cast-device').textContent='两边选择同一个扬声器';
+  }
+  function draw(sample){
+    const h=sample.health||{}, st=sample.state.stage||{};
+    const available=h.transport==='virtualcam' && h.engine_reachable===true && st.state==='live' && st.leased && sample.state.lease_age!=null && sample.state.lease_age<=45;
+    const key=String(st.session_epoch)+'/'+String(st.sessionid)+'/'+String(sample.state.config?.avatar_id);
+    if(!h.engine_reachable && h.engine_reachable!==false && session===key)return;
+    if(session!==key || !!available!==camera || (checkedAt && Date.now()-checkedAt>120000)){
+      const outdated=!!checkedAt;
+      session=key;camera=!!available;
+      clear();
+      if(outdated)result('上次检查已过期或输出有变化，请重新检查。');
+    }
+    controls();
+  }
+  function show(data){
+    const {sound,readers,shared}=data;
+    const seen=data.video&&camera;
+    label('cast-wx',data.wechat?'进程已启动':'未检测到进程',data.wechat);
+    label('cast-dy',data.douyin?'进程已启动':data.installed?'已安装 · 未启动':'未找到启动器',data.douyin);
+    const match=seen && readers===2 && shared>1;
+    label('cast-camera',match?'两路画面一致':seen?(readers===2?'未确认画面变化':'仅 '+readers+' 路可读'):'未检测到虚拟摄像头',match);
+    el('cast-frames').textContent=seen?'OBS Virtual Camera · '+shared+' 帧画面匹配':'请先检查数字人引擎和舞台';
+    label('cast-sound',!sound?'未找到引擎声道':sound.muted?'引擎已静音':sound.active?'检测到声音':'当前无电平',!!sound?.active&&!sound?.muted);
+    el('cast-device').textContent=sound?.device || '请在 Windows 音量合成器核对输出设备';
+    checkedAt=Date.now();
+    const msg=!seen?'画面未检测，请先检查引擎输出方式。':!match?'请先核对摄像头，必要时使用下方备用画面。':
+      !sound?.active||sound.muted?'请在数字人说话时再测一次，检查引擎输出与静音。':'本机两路可读、有声音。请分别核对两边的预览和电平。';
+    result(new Date().toLocaleTimeString()+' · '+msg+' 不代表平台开播状态。',!match||!sound?.active||sound.muted);
+  }
+  function request(action){
+    if(!enabled||busy||!authed)return;
+    busy=true;controls();
+    if(action==='cast-test'||action==='cast-audio')clear();
+    result(action==='cast-open'?'正在核对抖音启动器…':'正在检查本机输出…');
+    timer=setTimeout(()=>{busy=false;controls();result('桌面端未响应，请稍后重试。',true)},15000);
+    host.postMessage(action);
+  }
+  function mount(){
+    if(!host)return;
+    el('cast-test').onclick=()=>request(camera?'cast-test':'cast-audio');
+    el('cast-open').onclick=()=>request('cast-open');
+    el('cast-screen').onclick=()=>request('cast-screen');
+    host.addEventListener('message',e=>{
+      if(e.data==='cast-enabled'){
+        enabled=true;controls();
+        result('检测只读本机画面与电平，不录音、不开播。请在数字人说话时检查。');
+      } else if(typeof e.data==='string' && e.data.startsWith('cast ') && busy){
+        clearTimeout(timer); busy=false; controls();
+        if(!authed)return;
+        const payload=e.data.slice(5);
+        if(!payload.startsWith('{')){ result(payload); return; }
+        try{show(JSON.parse(payload))}catch(_){clear();result('无法读取检查结果，请重试。',true)}
+      }
+    });
+  }
+  return {mount,draw};
+})();
+
 window.DigiDesktop = (() => {
   const el = id=>document.getElementById(id);
   const bridge=window.chrome?.webview;
@@ -264,7 +467,7 @@ window.DigiDesktop = (() => {
   function prepareClose(sample=lastSample){
     if(!DigiDrafts.flush()) return 'unsaved';
     if(el('llm-key').value || el('tts-key').value) return 'secret';
-    if(DigiDrafts.hasPendingSettings()) return 'settings';
+    if(DigiDrafts.hasPendingSettings() || DigiDouyin.pending()) return 'settings';
     if(document.querySelector('[data-busy]') || el('quick-send').querySelector('button').disabled) return 'busy';
     if(!sample) return 'unknown';
     const p=sample.state.playout;
@@ -272,7 +475,7 @@ window.DigiDesktop = (() => {
     // 仅在等待新弹幕时就绪，开启自动接收不会让一键退出永远变成二次确认。
     const receiver = sample.dm?.receiver;
     if(sample.shop?.armed || p?.loop || p?.current || p?.resume_after_answer || p?.preparing_answers || sample.state.queue?.length ||
-       sample.health.engine_speaking || receiver?.pending || (receiver?.running && receiver.source!=='channels')) return 'playing';
+       sample.health.engine_speaking || sample.douyin?.pending || receiver?.pending || (receiver?.running && receiver.source!=='channels')) return 'playing';
     return 'ready';
   }
   const warning={
@@ -306,7 +509,7 @@ window.DigiDesktop = (() => {
     }
     if(quitOnly && (state==='ready' || (state==='playing' && closeMode===2))){quit('exit'); return}
     el('close-heading').textContent=quitOnly?'确认全部退出？':'关闭工作台';
-    el('close-info').textContent=(warning[state] || '本机草稿已保存。')+' 视频号直播伴侣仍需单独结束。';
+    el('close-info').textContent=(warning[state] || '本机草稿已保存。')+' 视频号和抖音直播伴侣仍需分别结束。';
     el('close-choices').hidden=quitOnly;
     el('close-confirm').hidden=!quitOnly;
     el('close-remember').checked=false;
@@ -321,6 +524,8 @@ window.DigiDesktop = (() => {
   }
   function mount(){
     for(const b of document.querySelectorAll('[data-dismiss]'))b.onclick=()=>b.closest('dialog').close();
+    DigiDouyin.mount();
+    DigiCast.mount();
     if(!bridge) return;
     el('app-tools').hidden=false;el('desktop-settings').hidden=false;
     el('close-behavior').onchange=e=>setMode(Number(e.target.value));
@@ -347,6 +552,8 @@ window.DigiDesktop = (() => {
   function draw(sample){
     if(sample!==sampleRef){lastDraw=Date.now();sampleRef=sample}
     DigiDrafts.open(sample);
+    DigiDouyin.draw(sample.douyin);
+    DigiCast.draw(sample);
     const desk=sample.desktop;
     const banner=el('startup-status');
     const isStarting=desk?.running && !sample.health.engine_reachable && desk.uptime<120;

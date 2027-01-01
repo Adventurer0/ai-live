@@ -14,7 +14,7 @@ namespace DigiLive {
     sealed class CameraPreview : Form {
         const int W=432, H=768, Bytes=W*H*3;
         const string CaptureArgs="-nostdin -hide_banner -loglevel error -f dshow -rtbufsize 8M "+
-            "-i video=\"OBS Virtual Camera\" -map 0:v:0 -an -vf scale=432:768:flags=fast_bilinear "+
+            "-i video=\"OBS Virtual Camera\" -map 0:v:0 -an -vf scale=432:768:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=432:768:(ow-iw)/2:(oh-ih)/2:color=0x00FF00,setsar=1 "+
             "-threads 1 -pix_fmt bgr24 -f rawvideo pipe:1";
         readonly string ffmpeg;
         readonly Timer timer=new Timer {Interval=20};

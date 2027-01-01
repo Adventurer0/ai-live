@@ -232,6 +232,31 @@ td button { font-size:12px; padding:4px 9px; margin:1px 2px }
 .avatar-job.error { --meter:var(--bad); border-color:#65393d }
 .job-error,.avatar-job.error .job-detail span { color:var(--bad) }
 #avatar-upload .avatar-job { --meter:#94c2ff }
+.cast-panel { margin:0 0 22px; border:1px solid #34534f; background:var(--panel,#141a21); padding:20px; border-radius:14px; overflow-wrap:anywhere }
+.cast-panel h2 { margin:0;display:flex;align-items:center;gap:10px }
+.cast-panel h2 .icon,.cast-panel [data-ok="true"],.cast-targets a { color:var(--accent) }
+.cast-panel [data-ok="false"],.cast-panel .cast-error { color:#f6bb7c }
+.cast-panel .cast-heading { margin:0 0 15px }
+.cast-panel p { margin:6px 0; font-size:13px; color:var(--muted); line-height:1.7 }
+.cast-signal { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));background:#102725;border-radius:10px;border:1px solid #21463e;padding:15px 0 }
+.cast-signal>div {display:flex;flex-direction:column;gap:5px;padding:0 18px;min-width:0}
+.cast-signal>div+div {border-left:1px solid #285149}
+.cast-signal strong {font-size:17px}
+.cast-signal small,.cast-signal span,.cast-targets span { color:var(--muted);font-size:12px }
+.cast-targets {margin:14px 0 10px;gap:12px}
+.cast-targets>div {padding:14px 16px;border-radius:10px;border:1px solid var(--line);background:#11161c;display:flex;flex-direction:column;align-items:flex-start}
+.cast-targets .row {margin:0;width:100%}
+.cast-targets p {margin-bottom:12px;flex:1}
+.cast-targets strong { color:#dbe3ea;white-space:normal }
+.cast-targets a {font-size:13px;padding:7px 0}
+.cast-panel details {margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.cast-panel summary {font-size:13px;cursor:pointer;color:#bdd0e0}
+.cast-panel details p {margin:10px 0}
+@media (max-width:680px) {
+ .cast-panel {padding:14px}
+ .cast-targets,.cast-signal {grid-template-columns:minmax(0,1fr)}
+ .cast-signal>div+div {margin-top:12px;padding-top:12px;border-top:1px solid #285149;border-left:0}
+}
 .lab-nav { padding:14px 18px; border:1px solid #286953; border-radius:12px; background:#122621; margin:0 0 16px }
 .lab-nav p { margin:2px 0 0 }
 #lab-panel { border-bottom:1px solid var(--line); padding-bottom:24px; margin-bottom:24px }
@@ -964,4 +989,29 @@ section#sec-replies.wide { padding:0; background:transparent; border:0 }
   .rr-radio { grid-template-columns:1fr }
   .rr-radio button { display:flex; justify-content:space-between; padding:9px 10px; text-align:left }
   #rr-panel .rr-radio small { font-size:12px!important; margin:0 }
+}
+
+#dy-panel { border-top:2px solid #428d83 }
+#dy-state { font-size:13px; margin-left:10px; color:var(--muted) }
+#dy-state.ok-text,#dy-answer,#cast-bind { color:var(--accent) }
+#dy-edit { border:0; border-top:1px solid var(--line); padding:16px 0; margin:14px 0 0; min-width:0 }
+#dy-edit>.row,#dy-activate>.row,#dy-message,#dy-answer:not(:empty) { margin-top:12px }
+#dy-edit:disabled { opacity:.75 }
+#dy-form label:not(.dy-choice) { display:grid; gap:5px; min-width:0; color:#ccd7df; font-size:13px }
+#dy-form input:not([type=radio],[type=checkbox]),#dy-form select { width:100%; min-width:0 }
+.dy-item { display:grid; grid-template-columns:82px minmax(130px,1fr) minmax(95px,.45fr) auto auto auto; align-items:end; gap:12px; padding:12px; border-radius:9px; background:var(--raised); margin-top:10px }
+#dy-form .dy-choice { display:flex; align-items:center; gap:6px; min-height:38px; cursor:pointer }
+.dy-choice input[type=radio] { width:16px; height:16px; accent-color:var(--accent); margin:0 }
+.dy-check { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:10px; align-items:end; padding-top:14px; border-top:1px solid var(--line) }
+#dy-activate { margin-top:15px; padding-top:14px; border-top:1px solid var(--line) }
+.dy-error { color:var(--bad); background:#331f26; border-radius:8px; padding:10px 14px }
+#dy-panel .hint { margin-top:5px }
+@media(max-width:1100px){
+  .dy-item { grid-template-columns:minmax(70px,.65fr) minmax(125px,1.5fr) minmax(92px,1fr) }
+}
+@media(max-width:620px){
+  .dy-item { grid-template-columns:1fr 1fr; gap:10px }
+  .dy-check { grid-template-columns:1fr }
+  .dy-item>label:nth-child(2) { grid-row:1; grid-column:1/-1 }
+  .dy-item>button { grid-column:1/-1 }
 }

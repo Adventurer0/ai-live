@@ -83,7 +83,7 @@
       <article class="panel player">
         <div class="panel-title">
           <h2 data-icon="wave">播报控制</h2>
-          <a href="#sec-system">输出设置 <span data-icon="chevron"></span></a>
+          <a href="#sec-system">双播与输出 <span data-icon="chevron"></span></a>
         </div>
         <div class="on-air">
           <a href="#sec-avatar" class="portrait" title="查看数字人形象">
@@ -357,6 +357,45 @@
 
   <section id="sec-danmaku" class="wide">
     <h2 data-icon="plug">弹幕接入与自动回答</h2>
+    <article id="dy-panel" class="reception-status">
+      <div class="channel-top">
+        <div><h3>抖音助手 <strong id="dy-state" role="status">未启动</strong></h3>
+          <p class="hint" id="dy-info">独立管理抖音商品。两边弹幕共用一个数字人，也会听到彼此的回答。</p></div>
+        <div class="row">
+          <button id="dy-open">设置抖音与商品</button>
+          <button id="dy-show" hidden>显示助手</button><button id="dy-stop" hidden>停止抖音接收</button>
+        </div>
+      </div>
+      <div id="dy-form" hidden>
+        <fieldset id="dy-edit">
+          <label>抖音直播间地址或数字房间号
+            <input id="dy-room" placeholder="https://live.douyin.com/数字房间号" maxlength="500" autocomplete="off">
+          </label>
+          <p class="hint">填自己有权管理的直播页地址。只保存房间号，不保存分享参数。助手需单独登录。</p>
+          <div class="row between"><b>抖音商品绑定</b><button id="dy-add">＋ 添加链接</button></div>
+          <p class="hint">只选已启用的商品。默认商品用于未提编号的问题。报价留空就不报价格，抖音切卡须在伴侣手动操作。</p>
+          <div id="dy-rows"></div>
+          <div class="row between">
+            <button id="dy-none">清除默认商品</button>
+            <div class="row"><button id="dy-reload">重新读取</button><button id="dy-save" class="primary">保存抖音设置</button></div>
+          </div>
+        </fieldset>
+        <div class="dy-check">
+          <label>无声试答 · 仅查已保存的抖音绑定和本机规则
+            <input id="dy-question" maxlength="300" placeholder="例如，3 号链接多少钱？"></label>
+          <button id="dy-test">查看命中结果</button>
+        </div>
+        <p id="dy-answer" role="status"></p>
+        <div id="dy-activate">
+          <p class="hint">接收开启后只读取新评论，过滤昵称和联系方式。遵循下方回答范围，优先使用预设和商品资料，未命中时可能把正文和相关资料发给已配置的模型服务。隐藏窗口仍接收。</p>
+          <div class="row between">
+            <label class="dy-choice"><input id="dy-review" type="checkbox">本场房间、商品和价格已核对，允许合并回答</label>
+            <button id="dy-start" class="primary" disabled>开启抖音接收</button>
+          </div>
+        </div>
+      </div>
+      <p id="dy-message" role="alert" hidden></p>
+    </article>
     <div class="reception-status">
       <div class="channel-top">
         <div><h3>视频号助手 <strong id="dm-state" role="status">未启动</strong></h3>
@@ -937,6 +976,37 @@
   </section>
 
   <section id="sec-system" class="wide">
+    <article class="cast-panel" id="cast-panel" aria-labelledby="cast-title">
+      <div class="row between cast-heading">
+        <div><h2 id="cast-title" data-icon="radio">视频号与抖音双播</h2>
+          <p>共用数字人和声音，两边分别开播、结束和管理商品。</p></div>
+        <button type="button" class="primary" id="cast-test" disabled>检查双路输出</button>
+      </div>
+      <div class="cast-signal">
+        <div><small>两路画面</small><strong id="cast-camera">等待检测</strong><span id="cast-frames">不录屏、不保存画面</span></div>
+        <div><small>数字人声音</small><strong id="cast-sound">等待检测</strong><span id="cast-device">在两边选择同一个扬声器</span></div>
+      </div>
+      <div class="grid2 cast-targets">
+        <div>
+          <div class="row between"><b>视频号直播伴侣</b><span id="cast-wx">未检测</span></div>
+          <p>保持现有场景。添加摄像头时选 <strong>OBS Virtual Camera</strong>，核对画面与声音电平。</p>
+          <a href="#sec-switch">查看视频号商品绑定 ›</a>
+        </div>
+        <div>
+          <div class="row between"><b>抖音直播伴侣</b><span id="cast-dy">未检测</span></div>
+          <p>添加素材 → 摄像头 → <strong>OBS Virtual Camera</strong>。在合成器选上方声音设备，核对预览。</p>
+          <button type="button" id="cast-open" disabled>打开抖音直播伴侣</button>
+          <a id="cast-bind" href="#sec-danmaku">设置抖音弹幕与商品 ›</a>
+        </div>
+      </div>
+      <p id="cast-result" role="status" class="hint">在新版桌面工作台内可以检测本机信号和打开伴侣。检测不会开播。</p>
+      <details><summary>备选画面与双播核对</summary>
+        <p>摄像头被占用时，可在抖音添加「窗口捕获」并选「DigiLive 数字人画面」。保持画面窗口打开。若需要绿幕和商品背景，两边分别添加并调整图层。不要采集工作台桌面。</p>
+        <button type="button" id="cast-screen" disabled>打开备用画面（静音）</button>
+        <p>只采集一次讲解声，避免麦克风回录和重复采集。扬声器可能包含系统提示音。双路检测只验证本机，不表示平台已开播或观众已听到。</p>
+        <p>请核对两边的商品编号、价格和优惠。两边都会听到同一段回答，抖音需手动切卡，抖音弹幕不会操作微信小店。请遵守平台数字人标识和真人互动要求。</p>
+      </details>
+    </article>
     <div class="desktop-settings" id="desktop-settings" hidden>
       <div><h2 data-icon="tray">桌面工作台</h2><p class="hint">最小化会隐藏到托盘。双击托盘图标或再次启动即可恢复。选择直接全部退出后，关闭窗口会立即结束当前讲解和接收。</p></div>
       <label>关闭窗口时<select id="close-behavior"><option value="0">每次询问</option><option value="1">隐藏到托盘</option><option value="2">直接全部退出（停止播报）</option></select></label>

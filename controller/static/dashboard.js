@@ -124,7 +124,7 @@ const Studio = (() => {
   const types = {script:'商品讲解',script_batch:'循环讲解',spot:'商品点播',answer:'弹幕回答',handoff:'转人工',direct:'临时播报'};
   const states = {requested:'点播排队',merged:'同链接已合并',answered:'已生成回答',asked:'待追问',handoff:'转人工',silent:'未回应',expired:'已过期',rejected:'未入队',
     queued:'等待中',dispatching:'准备中',playing:'播报中',played:'已播完',unknown:'未确认',canceled:'已取消',failed:'失败',received:'已接收'};
-  const sources = {manual:'手动',wxlive:'视频号',official:'平台',oba:'平台'};
+  const sources = {manual:'手动',wxlive:'视频号',douyin:'抖音',official:'平台',oba:'平台'};
   const providers = {preset:'预设',llm_cached:'模型回答复用', simple:'本机互动',llm:'大模型', rules:'规则', llm_pending:'等待模型', llm_blocked:'模型内容未核实，已用规则',llm_timeout:'模型等待超时，转本机处理',llm_fallback:'模型失败，已用规则'};
   const reasons = {
     offtopic:'未识别为商品问题', instruction:'过滤操作指令', other_product:'其他商品',
@@ -135,7 +135,9 @@ const Studio = (() => {
     stage_lease_missing:'舞台未登记', session_changed:'输出会话已变更', expired:'已超过等待时间',
     estop:'已急停', safe_hold:'安全保持中', operator_clear:'已清空待播', controller_restart:'控制器已重启',
     session_closed:'工作台已退出', run_changed:'排播状态已变化', source_changed:'已停止接收或场次、商品、设置已变更', reply_expired:'问题等候超过 30 秒，已跳过',
-    private:'已过滤联系方式', general_disabled:'未开启模型', simple:'简单互动', general:'普通问答',
+    dy_unbound:'请核对抖音链接或默认商品', dy_price:'缺少抖音核对价或涉及其他平台报价',
+    dy_changed:'商品资料已变，请重新核对抖音绑定', dy_multiple:'一次只回答一个抖音商品',
+    private:'已过滤联系方式或提及昵称', general_disabled:'未开启模型', simple:'简单互动', general:'普通问答',
     rule_disabled:'该商品已关闭这条规则', airline_partial:'登机与托运', airline_missing:'缺少登机所需电池资料',
     preset:'命中预设', grounded_summary:'按商品资料简述',
     source_time_too_old:'收到时已经过期', queue_full:'队列已满', engine_unreachable:'引擎连接失败',

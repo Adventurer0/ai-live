@@ -810,7 +810,7 @@ function renderChannel(dm) {
     !br?.enabled ? '未开启弹幕优先，问答可能排在长段讲解之后。' : '');
   $('dm-readiness').textContent = message;
   $('dm-readiness').hidden = !message;
-  const recent = (lastSample.inbox?.inbox || []).find(x => x.source !== 'manual' &&
+  const recent = (lastSample.inbox?.inbox || []).find(x => x.source !== 'manual' && x.source !== 'douyin' &&
     !String(x.event_id || '').startsWith('sim-') && (!x.room_id || x.room_id === latest.room) &&
     r.running && (!r.started_at || Date.parse(x.created_at) >= r.started_at*1000 - 1000));
   $('dm-latest').innerHTML = recent ? '最近收件 · ' + esc((recent.created_at || '').slice(11,19)) +

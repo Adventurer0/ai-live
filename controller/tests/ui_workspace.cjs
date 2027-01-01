@@ -128,6 +128,110 @@ async function run(browser,options){
   await update();
   await page.waitForSelector('#p-playout:text("等待播报")');
   await page.waitForSelector('#startup-status',{state:'hidden'});
+  await page.click('#sec-live .player a[href="#sec-system"]');
+  await page.waitForSelector('#cast-panel:visible');
+  assert.ok(await page.isDisabled('#cast-open'));
+  await page.evaluate(()=>window.incoming('cast-enabled'));
+  assert.equal(await last(),'ready');
+  await page.click('#cast-test');
+  assert.equal(await last(),'cast-test');
+  assert.ok(await page.isDisabled('#cast-open'));
+  const dual={video:true,readers:2,shared:29,wechat:true,douyin:false,installed:true,
+    sound:{device:'测试设备 · 扬声器',muted:false,active:true}};
+  const supply=payload=>page.evaluate(data=>window.incoming('cast '+JSON.stringify(data)),payload);
+  await supply(dual);
+  assert.match(await page.innerText('#cast-camera'),/两路画面一致/);
+  assert.match(await page.innerText('#cast-device'),/测试设备/);
+  assert.match(await page.innerText('#cast-result'),/不代表平台开播/);
+  await shot('dual');
+  await page.click('#cast-open');
+  assert.equal(await last(),'cast-open');
+  await page.evaluate(()=>window.incoming('cast 已请求打开抖音直播伴侣'));
+  await page.click('#cast-panel summary');
+  await page.click('#cast-screen');
+  assert.equal(await last(),'cast-screen');
+  await page.evaluate(()=>window.incoming('cast 备用窗口已打开'));
+  await page.click('#cast-test');
+  await supply({...dual,shared:0,readers:1,sound:{muted:true,active:false}});
+  assert.match(await page.innerText('#cast-camera'),/1 路/);
+  assert.match(await page.innerText('#cast-sound'),/静音/);
+  await page.setViewportSize({width:390,height:820});
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  await shot('dual-mobile');
+  await page.setViewportSize({width:1360,height:820});
+  sample.health.transport='webrtc';
+  await update();
+  await page.waitForSelector('#cast-test:text("检查伴侣与声音")');
+  assert.ok(await page.isDisabled('#cast-screen'));
+  await page.click('#cast-test');
+  assert.equal(await last(),'cast-audio');
+  await supply({...dual,video:false,sound:null});
+  assert.match(await page.innerText('#cast-camera'),/未检测到/);
+  assert.equal(writes.length,0);
+  // 绑定只写抖音设置。核对价只由手工确认，房间启用必须单独操作。
+  const dy={settings:{links:[],current:0,revision:0,room:''},desktop:true,products:catalog.products,
+    catalog_version:catalog.version,receiver:{running:false}};
+  const actions=[];
+  await page.route('**/v1/douyin',async route=>{
+    const req=route.request();
+    if(req.method()==='POST'){
+      const body=req.postDataJSON();
+      actions.push(body.action);
+      if(body.action==='save'){
+        if(!body.links[0].confirmed)return route.fulfill({status:400,json:{error:'请核对抖音 3 号的实际价格'}});
+        assert.deepEqual(body.links,[{number:3,sku:'A11',price:'119.90',confirmed:true}]);
+        assert.equal(body.current,3);
+        dy.settings={...body,revision:1};
+      }else if(body.action==='test'){
+        return route.fulfill({json:{model:false,result:{spoken:'抖音3号链接，核对价是119.90元。'}}});
+      }else if(body.action==='start'){
+        assert.equal(body.reviewed,true);assert.equal(body.revision,1);
+        sample.douyin=dy.receiver={running:true,phase:'online',received:2,answered:1};
+      }else if(body.action==='stop'){
+        sample.douyin=dy.receiver={running:false};
+      }
+    }
+    await route.fulfill({json:dy});
+  });
+  await page.click('#cast-bind');
+  await page.waitForSelector('#dy-form:visible');
+  await page.fill('#dy-room','12345');
+  await page.click('#dy-add');
+  await page.fill('#dy-rows .dy-number','3');
+  await page.selectOption('#dy-rows select','A11');
+  await page.check('#dy-rows [type=radio]');
+  await page.check('#dy-rows [type=checkbox]');
+  await page.fill('#dy-rows .dy-price','119.90');
+  assert.ok(!await page.isChecked('#dy-rows [type=checkbox]'));
+  assert.ok(await page.isDisabled('#dy-start'));
+  await page.click('#dy-save');
+  await page.waitForSelector('#dy-message:text("请核对抖音")');
+  await page.check('#dy-rows [type=checkbox]');
+  await page.click('#dy-save');
+  await page.waitForSelector('#dy-message:text("已保存")');
+  assert.ok(await page.isDisabled('#dy-start'));
+  await page.fill('#dy-question','三号多少钱');
+  await page.click('#dy-test');
+  await page.waitForSelector('#dy-answer:text("119.90")');
+  await page.locator('#dy-panel').scrollIntoViewIfNeeded();
+  await shot('douyin');
+  await page.setViewportSize({width:390,height:840});
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  await shot('douyin-mobile');
+  await page.setViewportSize({width:1360,height:820});
+  await page.check('#dy-review');
+  await page.click('#dy-start');
+  await page.waitForSelector('#dy-state:text("已识别")');
+  assert.ok(await page.isDisabled('#dy-room'));
+  await page.click('#dy-show');
+  await page.click('#dy-stop');
+  await page.waitForSelector('#dy-state:text("未启动")');
+  assert.ok(!(await page.isChecked('#dy-review')));
+  assert.deepEqual(actions,['save','save','test','start','show','stop']);
+  assert.equal(writes.length,0);
+  sample.health.transport='virtualcam';
+  await update();
+  await open('live');
   await page.fill('#quick-text','绝不保存的测试评论');
   assert.ok(!(await local()).includes('绝不保存'));
   await page.fill('#quick-text','');

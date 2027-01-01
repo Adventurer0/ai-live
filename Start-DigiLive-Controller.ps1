@@ -93,7 +93,7 @@ if ($CheckOnly) {
         Select-Object -First 1
     if ($webView) { Write-Host "WebView2 $($webView.Directory.Name)" }
     else { Write-Warning '默认路径未检测到 WebView2 Runtime，请检查是否安装。' }
-    foreach ($file in @('desktop\Studio.cs','desktop\Channels.cs','desktop\Background.cs','desktop\Shop.js','ctl\showcase.py','ctl\links.py','ctl\scenery.py','ctl\shop_bridge.py','static\showcase.js','ctl\collector.py','ctl\interaction.py','ctl\realtime.py','ctl\live_http.py','tools\offline_voice.ps1','desktop\Studio.manifest','desktop\DigiLive.ico','desktop\Exit.ico','tools\build_desktop.py','static\workspace.js')) {
+    foreach ($file in @('desktop\Studio.cs','desktop\Channels.cs','desktop\Background.cs','desktop\DualCast.cs','desktop\Douyin.cs','desktop\Douyin.js','ctl\douyin.py','desktop\Shop.js','ctl\showcase.py','ctl\links.py','ctl\scenery.py','ctl\shop_bridge.py','static\showcase.js','ctl\collector.py','ctl\interaction.py','ctl\realtime.py','ctl\live_http.py','tools\offline_voice.ps1','desktop\Studio.manifest','desktop\DigiLive.ico','desktop\Exit.ico','tools\build_desktop.py','static\workspace.js')) {
         if (-not (Test-Path -LiteralPath (Join-Path $controller $file) -PathType Leaf)) { throw "桌面组件不完整，缺少 $file" }
     }
     $selection = Join-Path $controller "data\engine-avatar.txt"
