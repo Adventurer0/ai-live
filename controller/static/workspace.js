@@ -251,11 +251,100 @@ const DigiDrafts = (() => {
 })();
 
 // 双播复用本机输出，客户端进程、画面可读和平台已开播分开表述。
+window.DigiPair = (() => {
+  const el=id=>document.getElementById('pair-'+id);
+  let proof='', rows=[], busy=false, armed=false;
+  const selected=()=>rows.filter(r=>r.box.checked).map(({wx,dy})=>({wx,dy}));
+  function controls(){
+    el('read').disabled=armed||busy;
+    el('verified').disabled=armed||busy;
+    el('arm').disabled=armed||busy||!proof||!selected().length||!el('verified').checked;
+    for(const r of rows){
+      r.box.disabled=armed||busy;
+      r.button.disabled=armed||busy||!proof||!r.box.checked;
+    }
+  }
+  function clear(){
+    el('options').hidden=true;
+    el('shelves').replaceChildren();el('list').replaceChildren();
+    el('verified').checked=false;proof='';rows=[];
+  }
+  function draw(shop){
+    if(!shop)return;
+    const wasFollowing=!el('stop').hidden;
+    armed=!!(shop.armed||shop.dual?.armed);
+    el('stop').hidden=!shop.dual?.armed;
+    if(!busy&&(shop.dual?.armed||wasFollowing)&&shop.dual?.message)el('note').textContent=shop.dual.message;
+    el('state').textContent=shop.dual?.armed?'双向跟随中':armed?'视频号单独点播中':'未联动';
+    if(armed&&proof)clear();
+    controls();
+  }
+  function add(parent,tag,value){
+    const item=document.createElement(tag);item.textContent=value;parent.append(item);return item;
+  }
+  function fill(data){
+    proof=data.proof;
+    for(const [name,list] of [['视频号',data.wx],['抖音',data.dy]]){
+      const col=add(el('shelves'),'div','');
+      add(col,'b',name+' · '+list.length+' 件');
+      for(const r of list){
+        const data=add(col,'p',r.number+' 号 · '+(r.price?'¥'+r.price:'价格待核对')+
+          (r.active?' · 讲解中':'')+'　'+r.title);
+        if(r.issue)add(data,'span','\n'+r.issue).className='dy-error';
+      }
+    }
+    for(const r of data.pairs){
+      const line=add(el('list'),'div',''), label=add(line,'label','');
+      label.className='dy-choice';
+      const box=add(label,'input','');box.type='checkbox';
+      add(label,'span','视频号 '+r.wx+' 号 ↔ 抖音 '+r.dy+' 号 · '+r.quote+'\n'+r.title+' / '+r.other);
+      const button=add(line,'button','同步讲解');
+      button.onclick=()=>run('dual_switch',r.wx);
+      box.onchange=()=>{el('verified').checked=false;controls()};
+      rows.push({box,button,wx:r.wx,dy:r.dy});
+    }
+    el('options').hidden=!rows.length;
+  }
+  async function run(action,number){
+    if(busy||armed)return;
+    if(DigiDrafts.get('shop')||DigiDouyin.pending()){
+      el('note').textContent='请先保存商品切换和抖音的改动，再读取两边货架。';return;
+    }
+    const read=action==='dual_read';
+    const body=read?{action}:{action,proof,number,verified:action==='dual_switch'||el('verified').checked,
+      pairs:selected().filter(r=>number===undefined||r.wx===number)};
+    busy=true;clear();controls();
+    el('note').className='hint';
+    el('note').textContent=read?'正在读取两个助手…':'正在核对讲解状态，请勿重复操作…';
+    try{
+      const result=await api('/v1/showcase',body);
+      if(read)fill(result);
+      el('note').textContent=result.message;
+    }catch(e){el('note').textContent=e.message;el('note').className='dy-error'}
+    finally{busy=false;controls();refresh()}
+  }
+  function mount(){
+    el('read').onclick=()=>run('dual_read');
+    el('verified').onchange=controls;
+    el('arm').onclick=()=>run('dual_follow');
+    el('stop').onclick=async()=>{
+      el('stop').disabled=true;
+      try{
+        const result=await api('/v1/showcase',{action:'dual_stop'});
+        el('note').textContent=result.message;
+        draw({dual:result});
+      }catch(e){el('note').textContent=e.message}
+      finally{el('stop').disabled=false;refresh()}
+    };
+  }
+  return {mount,draw};
+})();
+
 window.DigiDouyin = (() => {
   const el = id => document.getElementById('dy-'+id);
-  const phases = {opening:'正在打开', loading:'正在加载', waiting:'等待识别评论', online:'已识别评论区',
+  const phases = {login:'请登录或确认本场', opening:'正在打开', loading:'正在加载', waiting:'等待识别评论', online:'已识别评论区',
     format:'请重新定位评论', network:'页面加载失败', offline:'房间已变化', error:'助手异常', stale:'数据已中断'};
-  const reasons = {dy_unbound:'链接未绑定、商品不符或缺少默认商品', dy_price:'缺少核对价或问题超出报价范围',
+  const reasons = {dy_facts:'仅答已核实的商品参数，当前问题无可用资料', dy_unbound:'链接未绑定、商品不符或缺少默认商品', dy_price:'缺少核对价或问题超出报价范围',
     dy_changed:'商品资料已变化，请重新核对保存', dy_multiple:'每次只问一个抖音链接', private:'包含联系方式或昵称'};
   let saved, running=false, busy=false, dirty=false;
   function message(text='', bad=false){
@@ -314,9 +403,17 @@ window.DigiDouyin = (() => {
     node.querySelector('button').onclick=()=>{node.remove();change()};
     el('rows').append(node);
   }
+  function source(){
+    const shop=el('merchant').checked, label=el('room').closest('label');
+    label.hidden=label.nextElementSibling.hidden=shop;
+    el('merchant-help').hidden=!shop;
+  }
   function fill(data){
     saved=data;dirty=false;
-    el('room').value=data.settings.room;
+    el('merchant').checked=data.settings.room==='shop';
+    el('facts').checked=data.settings.facts_only??!data.settings.revision;
+    el('room').value=el('merchant').checked?'':data.settings.room;
+    source();
     el('review').checked=false;
     el('rows').replaceChildren();data.settings.links.forEach(add);
     el('answer').textContent='';
@@ -332,7 +429,7 @@ window.DigiDouyin = (() => {
       return {number, sku:node.querySelector('select').value, price:node.querySelector('.dy-price').value.trim(),
         confirmed:node.querySelector('[type=checkbox]').checked};
     });
-    return {room:el('room').value.trim(),revision:saved.settings.revision,catalog_version:saved.catalog_version,links,current};
+    return {facts_only:el('facts').checked,room:el('merchant').checked?'shop':el('room').value.trim(),revision:saved.settings.revision,catalog_version:saved.catalog_version,links,current};
   }
   async function run(action){
     if(busy)return;
@@ -359,6 +456,7 @@ window.DigiDouyin = (() => {
     el('form').hidden=false;el('open').textContent='收起设置';
   }
   function mount(){
+    el('merchant').onchange=source;
     el('edit').oninput=change;
     el('open').onclick=()=>{if(el('form').hidden)return open();el('form').hidden=true;el('open').textContent=dirty?'设置抖音 · 未保存':'设置抖音与商品'};
     el('add').onclick=()=>{add();change()};
@@ -525,6 +623,7 @@ window.DigiDesktop = (() => {
   function mount(){
     for(const b of document.querySelectorAll('[data-dismiss]'))b.onclick=()=>b.closest('dialog').close();
     DigiDouyin.mount();
+    DigiPair.mount();
     DigiCast.mount();
     if(!bridge) return;
     el('app-tools').hidden=false;el('desktop-settings').hidden=false;
@@ -553,6 +652,7 @@ window.DigiDesktop = (() => {
     if(sample!==sampleRef){lastDraw=Date.now();sampleRef=sample}
     DigiDrafts.open(sample);
     DigiDouyin.draw(sample.douyin);
+    DigiPair.draw(sample.shop);
     DigiCast.draw(sample);
     const desk=sample.desktop;
     const banner=el('startup-status');

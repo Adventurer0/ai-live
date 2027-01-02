@@ -1,7 +1,21 @@
 // 由独立的静音 WebView 调用。仅返回绑定房间的新增评论正文，不读取账户或网络请求。
 ((room, pick) => {
-  if (location.origin !== 'https://live.douyin.com' || location.pathname.replace(/\/$/, '') !== '/'+room)
+  const merchant = room === 'shop';
+  const panel = merchant && document.getElementById('live-control-root');
+  if (merchant ? (location.origin !== 'https://fxg.jinritemai.com' ||
+      !/^\/ffa\/content-tool\/live\/control\/?$/.test(location.pathname) || window !== top) :
+      (location.origin !== 'https://live.douyin.com' || location.pathname.replace(/\/$/, '') !== '/'+room))
     return {state:'offline'};
+  let zone;
+  if(merchant){
+    const liveLabel=text=>panel && [...panel.querySelectorAll('span,div,b,h1,h2,h3,p')].some(n=>n.childElementCount<2 &&
+        n.textContent.trim()===text && n.getClientRects().length && !n.closest('[hidden],[aria-hidden=true],[role=log]'));
+    if(!liveLabel('直播中') || liveLabel('直播已结束'))return {state:'offline'};
+    zone=panel.querySelector('#input-comment-block-id')?.parentElement;
+    for(let i=0;i<8 && zone && zone!==panel && !zone.innerText.includes('直播互动');i++)zone=zone.parentElement;
+    if(!zone || zone===panel || !panel.contains(zone) || !zone.innerText.includes('直播互动') ||
+       zone.innerText.includes('直播商品'))return {state:'format'};
+  }
   const key = Symbol.for('digilive.douyin.rows');
   const state = window[key] ||= {seen:new WeakMap(), root:null};
   const rowSelector = '.webcast-chatroom___item,[data-e2e="chat-message"],[data-e2e="live-chat-message"]';
@@ -10,7 +24,9 @@
   const plain = el => (el.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
   function body(row) {
     if (!row.getClientRects().length || row.matches(exclude) || row.querySelector(exclude)) return '';
-    const node = row.querySelector(bodySelector);
+    if(merchant && (!zone.contains(row)||row.closest('#input-comment-block-id,[class*=notice i],[class*=gift i]') ||
+        row.querySelector('textarea,input,button,[contenteditable=true]')))return '';
+    const node = row.querySelector(merchant?'[class*="comment-content" i],[class*="commentContent"]':bodySelector);
     const raw = plain(row);
     const match = raw.match(/^[^:：\r\n]{1,80}\s*[:：]\s*([\s\S]+)$/);
     // 有独立正文时直接读它。未知结构须有清晰的昵称分隔符，绝不转发整行。
@@ -47,9 +63,15 @@
   let rows, root;
   if (state.manual) {
     root = state.manual.root;
-    if (!root.isConnected || !root.getClientRects().length) return {state:'format'};
+    if (!root.isConnected || !root.getClientRects().length || merchant && !zone.contains(root)) return {state:'format'};
     rows = [...root.children].filter(el=>el.tagName===state.manual.tag);
   } else {
+    if(merchant){
+      root=zone;
+      rows=[...zone.querySelectorAll('[class*="comment-item" i],[class*="commentItem"],[class*="message-item" i],[class*="messageItem"],[role=listitem],li')];
+      rows=rows.filter(el=>!el.closest('#input-comment-block-id') && !rows.some(n=>el!==n&&el.contains(n)));
+      if(!rows.length && !zone.innerText.includes('暂无评论'))return {state:'format'};
+    }else{
     rows = [...document.querySelectorAll(rowSelector)];
     root = document.querySelector('.webcast-chatroom___list,[data-e2e="chatroom-list"]') || rows[0]?.parentElement;
     if (!root || !root.getClientRects().length) {
@@ -57,6 +79,7 @@
       return {state:'waiting'};
     }
     rows = rows.filter(el=>root.contains(el) && !el.querySelector(rowSelector));
+    }
   }
   const baseline = root !== state.root;
   state.root = root;

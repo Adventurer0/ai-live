@@ -53,6 +53,38 @@ async function test(browser){
   assert.equal((await tick()).state,'offline');
   await page.goto('https://example.invalid/'+room);
   assert.equal((await tick()).state,'offline');
+  const merchant=fs.readFileSync(path.join(__dirname,'../desktop/DouyinShop.js'),'utf8');
+  const shop=async(cmd={})=>page.evaluate(merchant+"("+JSON.stringify({op:'read',until:Date.now()+2000,...cmd})+")");
+  assert.equal((await shop()).error,'page');
+  await page.goto('https://fxg.jinritemai.com/ffa/content-tool/live/control');
+  await add('<div id="live-control-root"><span id="live">直播中</span><section>直播互动'+
+    '<div id="messages"><div class="comment-item">旧昵称：旧消息</div></div>'+
+    '<div id="input-comment-block-id"><input></div></section><h2>直播商品</h2>'+
+    '<section data-product-id="fixture"><input value="9"><div>样例甲 单电池</div><div>ID</div>'+
+    '<span>¥86.00</span> 到手价 <span>0/15 售出/库存</span><button>讲解</button><button>下架</button></section></div>');
+  const scan=async()=>page.evaluate(reader+"('shop',false)");
+  assert.equal((await scan()).state,'waiting');
+  await page.evaluate(()=>{window.fakeTime=7500;window.touched=[];
+    document.addEventListener('click',e=>window.touched.push(e.target.innerText));});
+  assert.deepEqual(await scan(),{state:'feed',live:'shop',comments:[]});
+  await page.evaluate(()=>document.querySelector('#messages').insertAdjacentHTML('beforeend',
+    '<div class="comment-item">观众甲：想看9号</div><div class="comment-item">观众乙：@某人 在吗</div>'));
+  assert.deepEqual((await scan()).comments,[{text:'想看9号'}]);
+  assert.deepEqual((await scan()).comments,[]);
+  const listing=await shop();
+  assert.deepEqual(listing.rows,[{number:9,title:'样例甲 单电池',id:'fixture',price:'86.00',active:false,canStart:true}]);
+  const take={op:'take',target:9,previous:null,expected:listing.rows};
+  assert.equal((await shop({...take,previous:2})).error,'changed');
+  assert.equal((await shop({...take,until:1})).error,'page');
+  await page.locator('[data-product-id] input').fill('8');
+  assert.equal((await shop(take)).error,'changed');
+  await page.locator('[data-product-id] input').fill('9');
+  assert.deepEqual(await shop(take),{clicked:true});
+  await page.evaluate(()=>document.getElementById('live').innerText='直播已结束');
+  assert.equal((await shop(take)).error,'page');
+  assert.equal((await scan()).state,'offline');
+  assert.deepEqual(await page.evaluate(()=>window.touched),['讲解']);
+  console.log('PASS: Merchant feed, paired read, changed number, exact control and ended stream');
   console.log('PASS: Douyin fixture, empty room, first question, history, nickname, gifts, reused rows, manual location and origin/room checks');
 }
 (async()=>{

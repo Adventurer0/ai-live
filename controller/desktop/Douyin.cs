@@ -19,14 +19,20 @@ namespace DigiLive {
         readonly Timer timer=new Timer {Interval=600};
         readonly JavaScriptSerializer json=new JavaScriptSerializer {MaxJsonLength=262144};
         readonly Action<string> send;
-        readonly string room, script, url;
+        readonly string room, script, url, shopScript;
+        bool checkingShop, approved;
+        bool Merchant { get { return room=="shop"; } }
+        const string Control="https://fxg.jinritemai.com/ffa/content-tool/live/control";
         bool stopped, busy, ready, pick;
         int generation;
         public DouyinAssistant(string profile,Icon icon,string number,Action<string> sink) {
-            room=number;send=sink;url="https://live.douyin.com/"+room;
+            room=number;send=sink;url=Merchant ? Control : "https://live.douyin.com/"+room;
             Text="DigiLive · 抖音弹幕助手（静音）";Icon=icon;Size=new Size(1190,780);
             using(var sr=new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream("DigiLive.Douyin.js"),Encoding.UTF8))
                 script=sr.ReadToEnd();
+            using(var sr=new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream("DigiLive.DouyinShop.js"),Encoding.UTF8))
+                shopScript=sr.ReadToEnd();
+            if(Merchant) Text="DigiLive · 抖店直播中控台（静音）";
             var bar=new FlowLayoutPanel {Dock=DockStyle.Top,AutoSize=true};
             var hide=new Button {Text="隐藏助手",AutoSize=true};
             var locate=new Button {Text="定位一条评论",AutoSize=true};
@@ -34,6 +40,9 @@ namespace DigiLive {
             hide.Click+=(s,e)=>Hide();
             locate.Click+=(s,e)=>{if(ready) pick=true;};
             reset.Click+=(s,e)=>{if(browser.CoreWebView2!=null) browser.CoreWebView2.Navigate(url);};
+            var verify=new Button {Text="确认是我的本场中控台",AutoSize=true,Visible=Merchant};
+            verify.Click+=(s,e)=>{if(ready && Allowed(browser.CoreWebView2.Source)) approved=true;};
+            bar.Controls.Add(verify);
             bar.Controls.AddRange(new Control[]{hide,locate,reset,status});
             Controls.Add(browser);Controls.Add(bar);
             status.Text="正在打开已指定的抖音直播页";
@@ -48,7 +57,35 @@ namespace DigiLive {
         bool Allowed(string source) {
             Uri u;
             return Uri.TryCreate(source,UriKind.Absolute,out u) && u.Scheme=="https" && u.IsDefaultPort &&
-                u.Host=="live.douyin.com" && u.UserInfo.Length==0 && u.AbsolutePath.TrimEnd('/')=="/"+room;
+                u.UserInfo.Length==0 && (Merchant ? u.Host=="fxg.jinritemai.com" &&
+                u.AbsolutePath.TrimEnd('/')=="/ffa/content-tool/live/control" :
+                u.Host=="live.douyin.com" && u.AbsolutePath.TrimEnd('/')=="/"+room);
+        }
+        bool LoginSite(string source) {
+            Uri u;
+            return Merchant && Uri.TryCreate(source,UriKind.Absolute,out u) && u.Scheme=="https" &&
+                u.IsDefaultPort && u.UserInfo.Length==0 &&
+                (u.Host=="jinritemai.com" || u.Host.EndsWith(".jinritemai.com",StringComparison.Ordinal) ||
+                 u.Host=="passport.douyin.com" || u.Host=="sso.douyin.com");
+        }
+        public async void CheckShop(string body) {
+            if(!Merchant || checkingShop || stopped || !ready || !approved) return;
+            int version=generation;
+            checkingShop=true;
+            try {
+                var cmd=json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(Convert.FromBase64String(body)));
+                var core=browser.CoreWebView2;
+                var op=cmd["op"] as string;
+                Guid nonce;
+                if(!Allowed(core.Source) || cmd["live"] as string!=room || (op!="read" && op!="take") ||
+                   !Guid.TryParseExact(cmd["nonce"] as string,"N",out nonce))return;
+                cmd.Remove("live");cmd.Remove("nonce");
+                string raw=await core.ExecuteScriptAsync(shopScript+"("+json.Serialize(cmd)+")");
+                if(stopped || !ready || !approved || version!=generation || !Allowed(core.Source))return;
+                var data=json.Deserialize<Dictionary<string,object>>(raw);
+                if(data!=null)send(json.Serialize(new {state="cards",live=room,nonce=nonce.ToString("N"),data=data}));
+            } catch(Exception) { /* 回读失败，由控制器禁止继续切卡 */ }
+            finally {checkingShop=false;}
         }
         void Publish(string phase,string label,List<object> batch=null) {
             if(stopped) return;
@@ -75,13 +112,14 @@ namespace DigiLive {
                 core.PermissionRequested+=(s,e)=>e.State=CoreWebView2PermissionState.Deny;
                 core.DownloadStarting+=(s,e)=>e.Cancel=true;
                 core.NavigationStarting+=(s,e)=>{
-                    generation++; ready=false; pick=false;
-                    if(!Allowed(e.Uri)) { e.Cancel=true; Publish("offline","仅允许指定房间，点重新连接恢复");return; }
+                    generation++; ready=false; pick=false;approved=false;
+                    if(!Allowed(e.Uri) && !LoginSite(e.Uri)) { e.Cancel=true; Publish("offline","仅允许指定房间，点重新连接恢复");return; }
                     Publish("loading","正在加载直播页，请自行完成登录");
                 };
                 core.NavigationCompleted+=(s,e)=>{
                     ready=e.IsSuccess && Allowed(core.Source);
-                    if(!ready) Publish("network","加载失败，请检查登录和房间号后重新连接");
+                    if(Merchant && !ready && e.IsSuccess) Publish("login","请本人登录抖店并打开直播中控台");
+                    else if(!ready) Publish("network","加载失败，请检查登录和房间号后重新连接");
                 };
                 core.ProcessFailed+=(s,e)=>{ready=false;Publish("error","网页异常，请在工作台停收再开启");};
                 timer.Start();
@@ -95,11 +133,13 @@ namespace DigiLive {
             try {
                 var core=browser.CoreWebView2;
                 if(!Allowed(core.Source)) {ready=false; Publish("offline","房间发生变化，已停止读取");return;}
+                if(Merchant && !approved){Publish("login","请核对当前账号、直播和商品，点「确认是我的本场中控台」");return;}
                 bool locate=pick;pick=false;
                 string raw=await core.ExecuteScriptAsync(script+"('"+room+"',"+(locate?"true":"false")+")");
                 if(stopped || !ready || version!=generation || !Allowed(core.Source)) return;
                 var obj=json.Deserialize<Dictionary<string,object>>(raw);
                 string phase=obj["state"] as string;
+                if(phase=="offline"){approved=false;Publish("offline","未识别到直播中，请检查登录及场次并重新确认");return;}
                 if(phase=="selecting"){Publish("waiting","请点击一条普通评论的正文，至少要有两条可见评论");return;}
                 if(phase=="waiting"){Publish("waiting","等待评论，若已有多条请点击「定位一条评论」");return;}
                 if(phase!="feed" || (obj["live"] as string)!=room) {

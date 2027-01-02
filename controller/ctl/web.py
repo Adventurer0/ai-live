@@ -26,7 +26,7 @@ from . import avatars, collector, danmaku, dashboard, edge_tts, interaction, liv
 from .engine import Engine, EngineError
 from . import avatar_lab
 from .qa import analyze
-from . import douyin, links, model_settings, scenery, shop_bridge, showcase
+from . import douyin, dualshelf, links, model_settings, scenery, shop_bridge, showcase
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "static"
@@ -262,7 +262,7 @@ def _douyin_comment(room, text, nickname, event_id, occurred_at="", *, current=N
 
 def _douyin_lane(text):
     with store.read_snapshot():
-        _, cfg, result = douyin.resolve(text, store.config())
+        _, cfg, result = douyin.resolve(text, store.config(), live=True)
         if interaction.use_model(result, cfg.get("llm") or {}):
             return "general" if result.get("reason") == "general" else False
         return True
@@ -376,7 +376,7 @@ def answer_comment(payload, *, current=None, internal_douyin=False):
     cfg = store.config()
     if dy:
         with store.read_snapshot():
-            ctx, cfg, result = douyin.resolve(text, cfg)
+            ctx, cfg, result = douyin.resolve(text, cfg, live=True)
     else:
         ctx = ctx_for(room)
         result = _resolve(text, ctx, cfg)
@@ -1812,6 +1812,8 @@ def _run_controller(httpd):
         STATE.playout.audio_stalled = audio_stalled
     bridge = shop_bridge.Bridge(collector.FEED, getattr(httpd, "notify_shop", None))
     STATE.shop = showcase.Director(STATE.playout, collector.FEED, STATE.scene, bridge, _shop_reply)
+    dualshelf.Pairing(STATE.shop, collector.DOUYIN,
+                      shop_bridge.Bridge(collector.DOUYIN, getattr(httpd, "notify_shop", None)))
     if os.environ.get("DIGILIVE_START_PAUSED") == "1":
         STATE.playout.pause("silent_start")
     STATE.shop.start()

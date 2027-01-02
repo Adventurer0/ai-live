@@ -28,7 +28,8 @@ def products():
 
 def validate(data):
     match = ROOM.fullmatch(str(data.get("room", "")).strip())
-    if not match:
+    merchant = data.get("room") == "shop"
+    if not merchant and not match:
         raise ValueError("请填抖音直播页的数字房间号或 https://live.douyin.com/数字，不能填分享短链")
     rows = data.get("links")
     if not isinstance(rows, list) or len(rows) > 100:
@@ -54,7 +55,10 @@ def validate(data):
     current = data.get("current", 0)
     if type(current) is not int or current and current not in result:
         raise ValueError("请选一个已绑定的抖音默认链接，或选择无默认商品")
-    return dict(room=match[1], current=current, links=list(result.values()))
+    restricted = data.get("facts_only", merchant)
+    if type(restricted) is not bool:
+        raise ValueError("请重新选择抖音回答范围")
+    return dict(room="shop" if merchant else match[1], current=current, links=list(result.values()), facts_only=restricted)
 
 
 def save(data):
@@ -87,7 +91,7 @@ def unsafe_offer(text):
     return bool(OFFER.search(compact) or links._REF.search(compact))
 
 
-def resolve(text, cfg):
+def resolve(text, cfg, *, live=False):
     """构造独立的商品上下文。禁止把视频号价格或其它链接交给模型。"""
     def silent(reason):
         return {}, cfg, {"action": "silent", "reason": reason}
@@ -103,7 +107,9 @@ def resolve(text, cfg):
     parsed = links.parse(t)
     if not parsed and re.search(r"链接|号商品|商品卡|[0-9零一二两三四五六七八九十百]号", t):
         return silent("dy_unbound")
-    nums = parsed["numbers"] if parsed else [state["current"]]
+    source = collector.DOUYIN.shop if live and not parsed else None
+    selected_number = source.current_number() if source else None
+    nums = parsed["numbers"] if parsed else [state["current"] if selected_number is None else selected_number]
     if len(nums) != 1:
         return silent("dy_multiple")
     row = links.bindings(state).get(nums[0])
@@ -116,7 +122,7 @@ def resolve(text, cfg):
         return silent("dy_unbound")
     question = (parsed["question"] or "介绍这款") if parsed else t
     if links._PRICE.search(question) or re.search("价格|优惠|便宜|折扣|券|多少块", question):
-        if not row or not row["price"] or not row["confirmed"] or not PRICE.fullmatch(question):
+        if state.get("facts_only") or not row or not row["price"] or not row["confirmed"] or not PRICE.fullmatch(question):
             return silent("dy_price")
         return {}, cfg, dict(action="answer", reason="link_quote", field="price", subject_sku=sku,
                              spoken=f"抖音{nums[0]}号链接，核对价是{row['price']}元，实际以抖音商品页为准。")
@@ -133,11 +139,27 @@ def resolve(text, cfg):
             facts[key] = ({**fact, "source_quote": ""} if unsafe_offer(fact.get("source_quote", "")) else fact)
     ctx = dict(active_sku=sku, confirmed=bool(sku), products=selected, facts={sku: facts} if sku else {}, mode="live")
     options = cfg.get("llm") or {}
-    if options.get("mode") == "primary":
+    if state.get("facts_only"):
+        cfg = {**cfg, "llm": {**options, "enabled": False, "mode": "auto"}}
+    elif options.get("mode") == "primary":
         cfg = {**cfg, "llm": {**options, "mode": "auto"}}
     result = interaction.resolve(question, ctx, cfg)
     if not sku and result.get("reason") not in ("simple", "general"):
         return silent("dy_unbound")
     if result.get("field") == "price" or unsafe_offer(result.get("spoken", "")):
         return silent("dy_price")
+    if state.get("facts_only"):
+        # fact_map 已筛过审核状态和有效期。稳定参数可以没有截止日。
+        known = {f["id"] for f in facts.values() if f.get("speakable") and f.get("source_quote")
+                 and not qa.is_test_fact(f, ctx)}
+        if result.get("reason") == "preset" and not result.get("evidence"):
+            # 没有证据的整段预设不能直接朗读，改用有资料依据的商品摘要。
+            policies = cfg.get("interaction") or {}
+            result = interaction.resolve(question, ctx, {**cfg, "interaction": {**policies, "presets": {}}})
+            if unsafe_offer(result.get("spoken", "")):
+                return silent("dy_price")
+        if (not sku or result.get("action") != "answer"
+                or result.get("reason") not in ("grounded", "grounded_summary", "preset")
+                or not result.get("evidence") or not set(result["evidence"]).issubset(known)):
+            return silent("dy_facts")
     return ctx, cfg, result

@@ -469,10 +469,10 @@ const Showcase = (() => {
   function controls(){
     if(!state || !form) return;
     reviewBanner();
-    const active=state.armed;
+    const active=state.armed||!!state.dual?.armed;
     el('edit').disabled=active || busy;
     el('actions').hidden=active;
-    el('disable').hidden=!active;
+    el('disable').hidden=!state.armed;
     el('disable').disabled=busy;
     el('legacy').hidden=active;
     el('save').disabled=busy || conflict;
@@ -492,7 +492,7 @@ const Showcase = (() => {
     el('save').textContent=(!detail.settings.video.enabled && form.video.enabled) ? '保存并开启背景' : '保存点播配置';
     el('dirty').textContent=conflict ? '已有更新，请重新读取设置并核对' :
       dirty() ? (draft()?'修改已存为本机草稿，保存后生效':'按商品资料预填，请核对后保存') :
-      !form.video.enabled ? '自动切卡前请开启背景输出' : '配置已保存 · 每场单独授权';
+      !form.video.enabled ? '视频号单端自动切卡前请开启背景输出' : '配置已保存 · 每场单独授权';
     reconcile();
   }
   function live(data){

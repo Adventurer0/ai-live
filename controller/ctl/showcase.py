@@ -36,6 +36,7 @@ class Director:
         self.thread = threading.Thread(target=self._run, name="shop-presenter", daemon=True)
         self.cfg = links.read()
         self.items = links.catalog()
+        self.pair = None
         self._bindings = links.bindings(self.cfg)
         self._coupons = {}
         self.last_read = self.proof = None
@@ -65,6 +66,8 @@ class Director:
         self.wake.set()
         if self.feed.shop is self:
             self.feed.shop = None
+        if self.pair and self.pair.feed.shop is self.pair:
+            self.pair.feed.shop = None
         self.disable("工作台已退出")
         if self.thread.is_alive():
             self.thread.join(4)
@@ -170,7 +173,7 @@ class Director:
             version = store.catalog_version() if observed else None
             warnings = {sku: issue for sku in self.items
                         if (issue := self.script_warning(sku, observed, bound=bound, version=version))}
-            data = {"armed": active, "phase": self.phase, "message": self.message,
+            data = {"dual": self.pair.status() if self.pair else {}, "armed": active, "phase": self.phase, "message": self.message,
                     "connected": bool(self.feed.session()), "current": self.current,
                     "focus": (self.focus or {}).get("number"), "home": (self.home or {}).get("number"),
                     "queue": [r["number"] for r in self.queue], "seconds_left": max(0, round(self.until - self.clock())),
@@ -195,6 +198,10 @@ class Director:
 
     def command(self, data):
         op = data.get("action")
+        if op in ("dual_read", "dual_switch", "dual_follow", "dual_stop"):
+            if self.pair is None:
+                raise CheckFailed("双端跟随需要桌面助手")
+            return self.pair.command(data)
         if op == "disable":
             self.disable("已转人工，请重新核对实际讲解卡")
         elif op == "show_video":
@@ -208,6 +215,8 @@ class Director:
             return self.plan(data)
         else:
             with self.transition:
+                if self.pair and self.pair.active:
+                    raise CheckFailed("请先停止双端跟随")
                 if self.armed or self.activating:
                     raise CheckFailed("本场自动切卡已启用，修改前请先转人工")
                 if op == "save":
@@ -355,6 +364,8 @@ class Director:
         # 先截断在途门禁，操作员不必等待助手返回才停止新的点击。
         self.armed = False
         with self.transition:
+            if self.pair:
+                self.pair.clear()
             if not self.session:
                 self.proof = None
                 return
@@ -660,6 +671,8 @@ class Director:
     def step(self):
         """状态推进只在一个工作线程中执行。每次最多提交一个讲解操作。"""
         now = self.clock()
+        if self.pair and self.pair.active:
+            self.pair.tick()
         if now - self.last_monitor > .8:
             self.last_monitor = now
             self.scene.watchdog()

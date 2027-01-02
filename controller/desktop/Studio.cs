@@ -271,7 +271,7 @@ namespace DigiLive {
             string[] parts=line.Split(' ');
             Guid guid;
             if(parts.Length!=3 || !Guid.TryParseExact(parts[1],"N",out guid) ||
-               !System.Text.RegularExpressions.Regex.IsMatch(parts[2],"^[1-9][0-9]{0,19}$")) return;
+               !System.Text.RegularExpressions.Regex.IsMatch(parts[2],"^(?:shop|[1-9][0-9]{0,19})$")) return;
             string id=parts[1];
             if(douyin==null || id!=douyinToken) {
                 EndDouyin();douyinToken=id;
@@ -309,6 +309,7 @@ namespace DigiLive {
                     if(line.StartsWith("SHOP ",StringComparison.Ordinal)){
                         string[] fields=line.Split(new[]{' '},3);
                         if(fields.Length==3 && channels!=null && fields[1]==channelsToken) channels.CheckShop(fields[2]);
+                        else if(fields.Length==3 && douyin!=null && fields[1]==douyinToken) douyin.CheckShop(fields[2]);
                         continue;
                     }
                     if(!line.StartsWith("CHANNELS OPEN ",StringComparison.Ordinal)) continue;

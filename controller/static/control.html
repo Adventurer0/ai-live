@@ -181,6 +181,21 @@
       <div id="sh-alert" role="status" hidden></div>
       <div id="sh-warning" role="status" hidden></div>
       <div id="sh-reviews" hidden></div>
+      <details id="pair-panel">
+        <summary>视频号 + 抖音 · 统一商品切换 <span class="badge" id="pair-state">未联动</span></summary>
+        <p class="hint">先在「弹幕接入」接通视频号和抖店中控台，分别保存两边商品绑定。按本机商品和已核价配对，允许两边编号不同。</p>
+        <button id="pair-read">读取两边货架</button>
+        <button id="pair-stop" class="danger" hidden>停止跟随</button>
+        <p id="pair-note" role="status">读取不会切卡。核对套餐后，点「同步讲解」会依次点击两边的讲解按钮。若只成功一边，请手动对齐。</p>
+        <div id="pair-shelves"></div>
+        <div id="pair-options" hidden>
+          <p class="hint">只勾选核实为同款、同套餐的组合。切换成功后当前商品会更新。两边仍共用声音，循环稿里写死的链接号和价格不会自动改写。</p>
+          <div id="pair-list"></div>
+          <p class="hint">双向跟随适合手动选品。启用前，两边都不讲解，或在讲解同一组已勾选的商品。启用后在任一平台点「讲解」，工作台确认状态变化后只切另一个平台。弹幕不切卡，结束讲解不跟随。</p>
+          <label class="dy-choice"><input type="checkbox" id="pair-verified">本场允许任一平台手动讲解时，另一边跟随已勾选的套餐</label>
+          <button id="pair-arm" class="primary" disabled>启用双向跟随</button>
+        </div>
+      </details>
       <div class="sh-tabs" aria-label="点播配置">
         <button data-sh-tab="links" aria-pressed="true">链接与报价</button>
         <button data-sh-tab="talks" aria-pressed="false">共用短讲</button>
@@ -281,7 +296,7 @@
         <div id="sh-observed"></div>
         <div id="sh-confirm">
           <label class="check"><input type="checkbox" id="sh-verify">我已核对本场商品、链接、报价和短讲，授权软件操作这些商品的讲解按钮。</label>
-          <button id="sh-arm" class="primary" disabled>启用本场自动切卡</button>
+          <button id="sh-arm" class="primary" disabled>仅启用视频号自动切卡</button>
         </div>
         <p class="hint">这里会操作真实的讲解卡。请在伴侣确认当前是彩排还是正式直播。助手换场、商品调序或状态不明时将停止讲解并提示人工核对。</p>
         <details id="sh-manual">
@@ -368,12 +383,16 @@
       </div>
       <div id="dy-form" hidden>
         <fieldset id="dy-edit">
+          <label class="dy-choice"><input type="checkbox" id="dy-merchant">使用抖店直播中控台 · 接入评论和货架</label>
+          <p id="dy-merchant-help" class="hint" hidden>不用填房间号。开启后在内置助手登录，核对账号和场次，再点「确认是我的本场中控台」。双端联动另在「商品切换」启用。</p>
+          <label class="dy-choice"><input type="checkbox" id="dy-facts">抖音只答已核对的商品资料，不报价格</label>
+          <p class="hint">勾选后，抖音只使用本机已核对的商品参数和相关预设，不调模型，不回答闲聊或价格。下方价格仍可用于核对货架。原循环稿和视频号回答仍会在两边听到。</p>
           <label>抖音直播间地址或数字房间号
             <input id="dy-room" placeholder="https://live.douyin.com/数字房间号" maxlength="500" autocomplete="off">
           </label>
-          <p class="hint">填自己有权管理的直播页地址。只保存房间号，不保存分享参数。助手需单独登录。</p>
+          <p class="hint">普通直播页只接评论。填自己有权管理的直播页地址。只保存房间号，不保存分享参数。助手需单独登录。</p>
           <div class="row between"><b>抖音商品绑定</b><button id="dy-add">＋ 添加链接</button></div>
-          <p class="hint">只选已启用的商品。默认商品用于未提编号的问题。报价留空就不报价格，抖音切卡须在伴侣手动操作。</p>
+          <p class="hint">只选已启用的商品。默认商品用于未提编号的问题。抖音报价留空则不回答价格。两边共用声音，循环稿和视频号回答仍可能报出价格。</p>
           <div id="dy-rows"></div>
           <div class="row between">
             <button id="dy-none">清除默认商品</button>
@@ -387,7 +406,7 @@
         </div>
         <p id="dy-answer" role="status"></p>
         <div id="dy-activate">
-          <p class="hint">接收开启后只读取新评论，过滤昵称和联系方式。遵循下方回答范围，优先使用预设和商品资料，未命中时可能把正文和相关资料发给已配置的模型服务。隐藏窗口仍接收。</p>
+          <p class="hint">接收开启后只读取新评论，过滤昵称和联系方式。遵循下方回答范围，优先使用预设和商品资料，关闭「只答已核对的商品资料」后，未命中时可能把正文和相关资料发给已配置的模型服务。隐藏窗口仍接收。</p>
           <div class="row between">
             <label class="dy-choice"><input id="dy-review" type="checkbox">本场房间、商品和价格已核对，允许合并回答</label>
             <button id="dy-start" class="primary" disabled>开启抖音接收</button>
@@ -1004,7 +1023,7 @@
         <p>摄像头被占用时，可在抖音添加「窗口捕获」并选「DigiLive 数字人画面」。保持画面窗口打开。若需要绿幕和商品背景，两边分别添加并调整图层。不要采集工作台桌面。</p>
         <button type="button" id="cast-screen" disabled>打开备用画面（静音）</button>
         <p>只采集一次讲解声，避免麦克风回录和重复采集。扬声器可能包含系统提示音。双路检测只验证本机，不表示平台已开播或观众已听到。</p>
-        <p>请核对两边的商品编号、价格和优惠。两边都会听到同一段回答，抖音需手动切卡，抖音弹幕不会操作微信小店。请遵守平台数字人标识和真人互动要求。</p>
+        <p>请核对两边的商品编号、价格和优惠。两边都会听到同一段回答，双向跟随只响应讲解状态变化，抖音弹幕不会切卡。可在「商品切换」核对两边货架。请遵守平台数字人标识和真人互动要求。</p>
       </details>
     </article>
     <div class="desktop-settings" id="desktop-settings" hidden>

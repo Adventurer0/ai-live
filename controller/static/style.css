@@ -1015,3 +1015,16 @@ section#sec-replies.wide { padding:0; background:transparent; border:0 }
   .dy-item>label:nth-child(2) { grid-row:1; grid-column:1/-1 }
   .dy-item>button { grid-column:1/-1 }
 }
+
+#pair-panel {margin:14px 0;padding:14px;border:1px solid var(--line);border-radius:12px}
+#pair-panel summary {font-weight:600;cursor:pointer}
+#pair-panel .hint,#pair-note {line-height:1.7;margin:10px 0}
+#pair-shelves {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(265px,100%),1fr));gap:12px}
+#pair-shelves>div {padding:12px;border:1px solid var(--line);border-radius:10px;max-height:260px;overflow:auto}
+#pair-shelves p,#pair-list span {white-space:pre-line;overflow-wrap:anywhere;font-size:13px;line-height:1.6}
+#pair-list>div {display:flex;justify-content:space-between;gap:10px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
+#pair-panel .dy-error {color:#ffc394}
+#pair-panel .dy-choice {display:flex;gap:8px;align-items:center;cursor:pointer}
+#pair-panel input {width:auto;flex:none}
+#pair-list button {flex:none}
+#pair-arm {margin-top:12px}

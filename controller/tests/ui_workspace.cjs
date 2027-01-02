@@ -195,6 +195,12 @@ async function run(browser,options){
   });
   await page.click('#cast-bind');
   await page.waitForSelector('#dy-form:visible');
+  assert.ok(await page.isChecked('#dy-facts'));
+  await page.uncheck('#dy-facts');
+  await page.check('#dy-merchant');
+  assert.equal(await page.isVisible('#dy-room'),false);
+  assert.ok(await page.isVisible('#dy-merchant-help'));
+  await page.uncheck('#dy-merchant');
   await page.fill('#dy-room','12345');
   await page.click('#dy-add');
   await page.fill('#dy-rows .dy-number','3');

@@ -139,6 +139,35 @@ async function run(browser,origin){
     await page.waitForSelector('#sh-lines [data-field="sku"]');
     assert.equal(await page.locator('#sh-lines .sh-line').count(),3);
     await shot('links');await width();
+    let done=false;
+    const dual=async route=>{
+      if(route.request().method()!=='POST')return route.fallback();
+      const body=route.request().postDataJSON();
+      const item={number:1,title:'样例甲',price:'80'};
+      if(body.action==='dual_read')return route.fulfill({json:{
+        wx:[item],dy:[{...item,number:7}],proof:'fixture',message:'请核对',
+        pairs:[{wx:1,dy:7,quote:'标准款80元',title:'样例甲',other:'<img src=invalid>'}]}});
+      assert.deepEqual(body,{action:'dual_switch',proof:'fixture',verified:true,number:1,pairs:[{wx:1,dy:7}]});
+      done=true;
+      return route.fulfill({json:{message:'模拟已对齐'}});
+    };
+    await page.route('**/v1/showcase',dual);
+    await page.click('#pair-panel summary');
+    await page.click('#pair-read');
+    await page.waitForSelector('#pair-list button');
+    assert.ok(await page.isDisabled('#pair-list button'));
+    assert.equal(await page.locator('#pair-list img').count(),0);
+    await page.check('#pair-list input');
+    assert.ok(await page.isDisabled('#pair-arm'));
+    await page.check('#pair-verified');
+    assert.ok(await page.isEnabled('#pair-arm'));
+    await shot('paired');await width();
+    await page.click('#pair-list button');
+    await page.waitForSelector('#pair-note:text("模拟已对齐")');
+    assert.ok(done);
+    assert.ok(await page.isHidden('#pair-options'));
+    await page.unroute('**/v1/showcase',dual);
+    await page.click('#pair-panel summary');
     assert.ok(await page.isDisabled('#sh-sync-list'));
     const file=async rows=>page.setInputFiles('#sh-ref-file',{
       name:'本机参考.json', mimeType:'application/json',

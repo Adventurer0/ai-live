@@ -268,7 +268,7 @@
   if (command.op !== 'take' || !Array.isArray(command.expected) || Date.now() > command.until ||
       command.expected.length !== all.length || command.expected.some((r,i) =>
         !['number','id','title','price','priceKind','originalPrice'].every(k => (r[k]??'') === (all[i][k]??''))) ||
-      all.find(r=>r.active)?.number !== command.previous) return {error:'changed'};
+      (all.find(r=>r.active)?.number ?? null) !== command.previous) return {error:'changed'};
   const chosen = all.find(r=>r.number===command.target);
   if (!chosen || chosen.active || !chosen.canStart || !visible(chosen.button) ||
       (chosen.priceKind==='pair' && command.confirmedPair!==chosen.number) ||
